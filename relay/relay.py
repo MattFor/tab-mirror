@@ -39,7 +39,12 @@ def valid(item) -> bool:
 	if item.get("del"):
 		return True
 	url = item.get("u")
-	return isinstance(url, str) and len(url) <= 16384 and url.startswith(("http://", "https://"))
+	# "about:newtab" stands for an empty tab
+	return (
+		isinstance(url, str)
+		and len(url) <= 16384
+		and (url == "about:newtab" or url.startswith(("http://", "https://")))
+	)
 
 
 def merge(incoming, source: str) -> list[dict]:

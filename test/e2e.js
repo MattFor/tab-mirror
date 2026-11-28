@@ -194,7 +194,7 @@ async function main() {
             );
             assert.ok(v.includes('a26 < a25') && has('b12')(v) && has('b25')(v) && !has('b01')(v) && !has('b11')(v));
             assert.equal(JSON.stringify(rig.hits), loaded, 'a page was fetched during the first sync');
-            assert.equal(relayItems('A').filter((it) => !it.del).length, 44);
+            assert.equal(relayItems('A').filter((it) => !it.del && it.u.startsWith('http')).length, 44);
         }
     );
 
@@ -226,6 +226,31 @@ async function main() {
         await close('A', 'n2');
         await mirrored('n2 closed', (v) => !has('n2')(v));
     });
+
+    await step(
+        'an empty tab opens and closes on both, turns into the page typed into it, and the tab in front closes too',
+        async () => {
+            const empty = async (inst) =>
+                (await rig.run(inst, SNAP)).filter((t) =>
+                    /^(about:(blank|newtab|home)|chrome:.*blanktab\.html)$/.test(t.url)
+                ).length;
+            const before = await empty('B');
+            assert.equal(await empty('A'), before);
+            rig.focus('A');
+            const id = await rig.run('A', 'return (await browser.tabs.create({})).id');
+            await until('an empty tab appeared on B', async () => (await empty('B')) === before + 1);
+            await sleep(1500);
+            await rig.run('A', `await browser.tabs.update(${id}, { url: ${JSON.stringify(`${base}typed`)} })`);
+            await mirrored('the empty tab became the page', has('typed'));
+            assert.deepEqual([await empty('A'), await empty('B'), hits('typed')], [before, before, 1]);
+            await rig.run('A', `await browser.tabs.remove(${id})`);
+            await mirrored('the tab in front was closed on both', (v) => !has('typed')(v));
+            const spare = await rig.run('A', 'return (await browser.tabs.create({ active: false })).id');
+            await until('a second empty tab appeared on B', async () => (await empty('B')) === before + 1);
+            await rig.run('A', `await browser.tabs.remove(${spare})`);
+            await until('and went away again', async () => (await empty('B')) === before);
+        }
+    );
 
     await step('un-nest, and closing a parent whose children stay', async () => {
         await open('A', 'c1', 'n1b');

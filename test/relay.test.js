@@ -76,14 +76,21 @@ test('a relay keeps the newest record, refuses a wrong token and drops bad recor
     const port = await freePort();
     await relay('solo', port);
     assert.equal((await push(port, [item('a', 1)], 'wrong')).status, 403);
-    const res = await push(port, [item('a', 2), item('a', 1), item('b', 1, { u: 'file:///etc/passwd' }), { sid: 'c' }]);
-    assert.deepEqual(await res.json(), { accepted: 1 });
+    const empty = item('e', 1, { u: 'about:newtab' });
+    const res = await push(port, [
+        item('a', 2),
+        item('a', 1),
+        empty,
+        item('b', 1, { u: 'file:///etc/passwd' }),
+        { sid: 'c' }
+    ]);
+    assert.deepEqual(await res.json(), { accepted: 2 });
     const [[name, state]] = await listen(port, 300);
     assert.equal(name, 'state');
-    assert.deepEqual(
-        state.map((it) => [it.sid, it.v[0]]),
-        [['a', 2]]
-    );
+    assert.deepEqual(state.map((it) => [it.sid, it.v[0]]).sort(), [
+        ['a', 2],
+        ['e', 1]
+    ]);
 });
 
 test('two relays exchange what each has, in both directions, and what arrives later', async () => {

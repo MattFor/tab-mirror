@@ -1,5 +1,5 @@
 // Browser side of the mirror: reads tabs into the model, applies the model to tabs, talks to the relay.
-import { SYNCABLE, capture, merge, newer, reconcile, tombstone } from './core.js';
+import { BLANK, SYNCABLE, capture, merge, newer, reconcile, tombstone } from './core.js';
 
 const SCAN_DELAY = 400; // after a tab event
 const SCAN_EVERY = 5000; // opener ids change without an event
@@ -10,6 +10,9 @@ const RELAY_SILENCE = 45000;
 const SETTLE = 5000; // a page that just loaded may still redirect itself
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+const EMPTY = /^(about:(blank|newtab|home)|chrome:\/\/browser\/content\/blanktab\.html)$/;
+// What a tab shows as far as the mirror cares: a web address, an empty tab, or nothing it can mirror.
+const address = (tab) => (EMPTY.test(tab.url) ? BLANK : SYNCABLE.test(tab.url) ? tab.url : null);
 const sidOf = new Map(); // tab id -> sid
 const tabOf = new Map(); // sid -> tab id
 const ours = new Set(); // tab ids we are closing ourselves
@@ -77,7 +80,7 @@ async function identify(tabs) {
         let sid = await browser.sessions.getTabValue(tab.id, 'sid');
         if (!sid || tabOf.has(sid)) {
             // nothing stored, or a duplicate of a tab that already carries this sid
-            if (!SYNCABLE.test(tab.url) || tab.status !== 'complete') {
+            if (!address(tab) || tab.status !== 'complete') {
                 continue;
             }
             sid = crypto.randomUUID();
@@ -111,7 +114,7 @@ async function scan() {
         .filter((t) => sidOf.has(t.id))
         .map((t) => ({
             sid: sidOf.get(t.id),
-            u: SYNCABLE.test(t.url) && t.status === 'complete' ? t.url : null,
+            u: t.status === 'complete' ? address(t) : null,
             user: navigated.has(t.id),
             t: t.title,
             pin: t.pinned,
@@ -137,7 +140,8 @@ const view = {
             sid: sidOf.get(t.id) ?? null,
             win: t.windowId,
             active: t.active,
-            loaded: !t.discarded,
+            // an empty tab has nothing to lose, so it may be swapped like an unloaded one
+            loaded: !t.discarded && address(t) !== BLANK,
             pin: t.pinned,
             par: parentOf(t)
         }));
@@ -164,12 +168,14 @@ const view = {
 
     async navigate(id, url) {
         settling.set(id, Infinity);
-        await browser.tabs.update(id, { url }).catch(() => {});
+        await browser.tabs.update(id, { url: url === BLANK ? 'about:blank' : url }).catch(() => {});
     },
 
     // An unloaded tab: nothing is fetched until someone opens it.
     async create(it, win, parentId) {
-        const props = { url: it.u, title: it.t || it.u, discarded: true, active: false, windowId: win };
+        // an empty tab is the browser's own new tab page; anything else starts unloaded
+        const page = it.u === BLANK ? {} : { url: it.u, title: it.t || it.u, discarded: true };
+        const props = { ...page, active: false, windowId: win };
         const parent = parentId === null ? null : await browser.tabs.get(parentId).catch(() => null);
         if (parent?.windowId === win) {
             props.openerTabId = parentId;

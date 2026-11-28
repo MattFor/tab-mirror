@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { arrange, capture, merge, reconcile, tombstone, tree } from '../extension/core.js';
+import { BLANK, arrange, capture, merge, reconcile, tombstone, tree } from '../extension/core.js';
 
 // A browser with Sidebery's tree rules (ported from its updateTabsTree), enough to catch a plan
 // that would make Sidebery re-parent tabs behind our back.
@@ -140,7 +140,7 @@ class FakeBrowser {
             sid: t.sid,
             win: 1,
             active: t.active,
-            loaded: t.loaded,
+            loaded: t.loaded && t.u !== BLANK,
             pin: t.pin,
             par: this.sidOf(t.par)
         }));
@@ -249,6 +249,33 @@ test('merge keeps the newer record and drops what is malformed', () => {
     assert.deepEqual(merge(state, [{ ...good, u: 'https://old.example/', v: [2, 'z'] }]), []);
     assert.deepEqual(merge(state, [{ sid: 's1', del: true, d: 5, v: [3, 'b'] }]), ['s1']);
     assert.equal(arrange(state.model).order.length, 0);
+});
+
+test('an empty tab is mirrored, and becomes the page typed into it', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    a.open('https://a.example/1');
+    const empty = a.open(BLANK);
+    await sync(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1', BLANK]);
+    a.go(empty, 'https://a.example/typed');
+    await sync(a, b);
+    assert.deepEqual(
+        b.list.map((t) => t.u),
+        ['https://a.example/1', 'https://a.example/typed']
+    );
+    a.close(empty);
+    await sync(a, b);
+    assert.equal(b.list.length, 1);
+    const state = { client: 'x', clock: 0, model: {}, shadow: {} };
+    const other = { sid: 's', t: '', pin: false, par: null, pos: 1, v: [1, 'a'] };
+    assert.deepEqual(
+        merge(state, [
+            { ...other, u: BLANK },
+            { ...other, sid: 't', u: 'about:config' }
+        ]),
+        ['s']
+    );
 });
 
 test('tabs added on both machines at once never come between a parent and its child', async () => {

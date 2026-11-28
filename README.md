@@ -43,7 +43,7 @@ There is nothing to operate. The toolbar button shows `!` while the relay on thi
 
 ### What is mirrored
 
-Tabs of normal windows that show an `http` or `https` page: address, title, pinned state, order and parent. Private windows, internal pages and container assignment are not; a mirrored tab opens in the default container.
+Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order and parent. Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
 
 ### Limits
 

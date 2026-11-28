@@ -6,6 +6,8 @@
 // from the shadow changed elsewhere.
 
 export const SYNCABLE = /^https?:\/\//;
+// what a record holds for an empty tab, whichever page the browser shows in one
+export const BLANK = 'about:newtab';
 const UNNEST_CONFIRM_MS = 2000;
 
 export function newer(a, b) {
@@ -29,7 +31,7 @@ function clean(it) {
             ...(Number.isFinite(it.pos) && { pos: it.pos })
         };
     }
-    if (typeof it.u !== 'string' || !SYNCABLE.test(it.u) || !Number.isFinite(it.pos)) {
+    if (typeof it.u !== 'string' || !(it.u === BLANK || SYNCABLE.test(it.u)) || !Number.isFinite(it.pos)) {
         return null;
     }
     return {
