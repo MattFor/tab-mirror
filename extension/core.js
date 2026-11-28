@@ -18,7 +18,16 @@ function clean(it) {
         return null;
     }
     if (it.del === true) {
-        return { sid: it.sid, v: it.v, del: true, d: Number(it.d) || 0 };
+        // a closed tab keeps where it was, for the children it may have left behind
+        const where = { par: typeof it.par === 'string' ? it.par : null, pin: it.pin === true };
+        return {
+            sid: it.sid,
+            v: it.v,
+            del: true,
+            d: Number(it.d) || 0,
+            ...where,
+            ...(Number.isFinite(it.pos) && { pos: it.pos })
+        };
     }
     if (typeof it.u !== 'string' || !SYNCABLE.test(it.u) || !Number.isFinite(it.pos)) {
         return null;
@@ -56,34 +65,35 @@ const ROOTS = '';
 
 // The order the records ask for: a depth-first walk of their tree. `pos` only orders siblings,
 // so tabs added on two machines at once can never land between a parent and its children.
-// Returns { order: [record], parent: sid -> sid | null }.
+// A closed tab keeps its place in the walk while its record lives, so children it left behind
+// stay where it was. Returns { order: [record], parent: sid -> sid | null }.
 export function arrange(model) {
-    const live = Object.values(model).filter((it) => !it.del);
-    const parent = new Map();
-    for (const it of live) {
-        let par = it.pin ? null : it.par;
-        // a parent that is closed, pinned or its own descendant is no parent
-        for (let up = par, steps = 0; up !== null; up = model[up].par, steps++) {
-            if (!model[up] || model[up].del || model[up].pin || up === it.sid || steps > live.length) {
-                par = null;
+    const placed = (it) => !it.del || Number.isFinite(it.pos);
+    const nodes = Object.values(model).filter(placed);
+    const children = new Map();
+    for (const it of nodes) {
+        let under = it.pin ? null : (it.par ?? null);
+        // a parent that is forgotten, pinned or its own descendant is no parent
+        for (let up = under, steps = 0; up !== null; up = model[up].par ?? null, steps++) {
+            if (!model[up] || !placed(model[up]) || model[up].pin || up === it.sid || steps > nodes.length) {
+                under = null;
                 break;
             }
         }
-        parent.set(it.sid, par);
-    }
-    const children = new Map();
-    for (const it of live) {
-        const key = parent.get(it.sid) ?? ROOTS;
-        children.set(key, [...(children.get(key) ?? []), it]);
+        children.set(under ?? ROOTS, [...(children.get(under ?? ROOTS) ?? []), it]);
     }
     const order = [];
-    const walk = (key) => {
+    const parent = new Map();
+    const walk = (key, openParent) => {
         for (const it of (children.get(key) ?? []).sort((a, b) => (before(a, b) ? -1 : 1))) {
-            order.push(it);
-            walk(it.sid);
+            if (!it.del) {
+                order.push(it);
+                parent.set(it.sid, openParent);
+            }
+            walk(it.sid, it.del ? openParent : it.sid);
         }
     };
-    walk(ROOTS);
+    walk(ROOTS, null);
     return { order, parent };
 }
 
@@ -154,8 +164,13 @@ export function capture(state, local, opts) {
             continue;
         }
         const sh = (shadow[tab.sid] ??= { u: tab.u ?? it.u, pin: tab.pin, par: parent.get(tab.sid), pos: it.pos });
-        if (tab.u && tab.u !== sh.u) {
-            sh.u = tab.u;
+        // An address counts as changed here only if someone was looking when it changed. A tab
+        // that wanders by itself (a redirect at start-up, a web app) is noted and not sent.
+        if (tab.u && !tab.user && tab.u !== (sh.seen ?? sh.u)) {
+            sh.seen = tab.u;
+        }
+        if (tab.u && tab.user && tab.u !== sh.u) {
+            sh.u = sh.seen = tab.u;
             if (it.u !== tab.u) {
                 it.u = tab.u;
                 it.t = tab.t;
@@ -265,21 +280,23 @@ function captureOrder(state, local, dirty, joined) {
 }
 
 export function tombstone(state, sid, now) {
-    if (state.model[sid] && !state.model[sid].del) {
-        state.model[sid] = { sid, del: true, d: now, v: [++state.clock, state.client] };
+    const old = state.model[sid];
+    if (old && !old.del) {
+        const where = { par: old.par ?? null, pin: old.pin === true, pos: old.pos };
+        state.model[sid] = { sid, del: true, d: now, v: [++state.clock, state.client], ...where };
     }
     delete state.shadow[sid];
 }
 
 // Model -> browser. `all` is every tab of the normal windows in order:
-// { id, sid, win, active, pin, par } (sid null when not mirrored, par the opener's sid).
+// { id, sid, win, active, loaded, pin, par } (sid null when not mirrored, par the opener's sid).
 //   navigate: [{ id, sid }]             the tab being looked at follows in place
 //   pin:      [{ id, sid, pinned }]
 //   remove:   [{ id, sid }]              leaves first
 //   place:    [{ sid, id, win, par, create, move, agreed }] in target order; a new or moved
 //                                        tab goes right after the entry before it in its window
 //   unsafe:   the tree could not be made to match, so nothing may be moved this time
-//   stale:    a tab nobody is looking at keeps an old address until someone is
+//   stale:    a loaded tab keeps its old address until someone looks at it
 export function plan(state, all, ctx) {
     const { model, shadow } = state;
     const { order: target, parent: wanted } = arrange(model);
@@ -289,10 +306,16 @@ export function plan(state, all, ctx) {
     const tabs = new Map(local.filter((t) => t.sid).map((t) => [t.sid, t]));
     const out = { navigate: [], pin: [], remove: [], place: [], unsafe: false, stale: false };
 
+    // The tab in front and the branch above it are never rebuilt. A loaded tab, and the branch
+    // above it, is not rebuilt for a new address alone: it keeps running and catches up when looked at.
     const blocked = new Set();
+    const running = new Set();
     for (const t of local) {
         for (let sid = t.active ? t.sid : null; sid && !blocked.has(sid); sid = tabs.get(sid)?.par) {
             blocked.add(sid);
+        }
+        for (let sid = t.loaded || t.active ? t.sid : null; sid && !running.has(sid); sid = tabs.get(sid)?.par) {
+            running.add(sid);
         }
     }
 
@@ -305,8 +328,9 @@ export function plan(state, all, ctx) {
         }
         const url = it.u !== sh.u;
         const mismatch = wanted.get(it.sid) !== t.par;
-        // a mismatch the model did not cause and the shadow does not explain is a local change still to be read
-        const waiting = mismatch && it.par === sh.par && sh.par !== t.par;
+        // a parent that changed here and is not in the record yet is a local change still to be
+        // read; until then the record's position belongs to its old siblings and must not be used
+        const waiting = it.par === sh.par && sh.par !== t.par;
         const structure = (mismatch && !waiting) || replace.has(wanted.get(it.sid));
         if (waiting) {
             out.unsafe = true;
@@ -314,7 +338,7 @@ export function plan(state, all, ctx) {
         if (!url && !structure) {
             continue;
         }
-        if (!blocked.has(it.sid)) {
+        if (!(structure ? blocked : running).has(it.sid)) {
             replace.add(it.sid);
         } else if (structure) {
             out.unsafe = true;
@@ -395,11 +419,14 @@ function settle(state, sid, fields) {
         for (const f of fields) {
             sh[f] = it[f];
         }
+        if (fields.includes('u')) {
+            delete sh.seen;
+        }
     }
 }
 
 // Run a plan against `browser`:
-//   tabs() -> the list plan() takes         remove(id)          navigate(id, url)
+//   tabs() -> the list plan() takes         remove(id, forget)  navigate(id, url)
 //   create(record, win, parentId) -> id     pin(id, pinned)     moveAfter(id, prevId, pinned)
 // Order stays frozen (state.frozen) for as long as a plan comes back unsafe.
 export async function reconcile(state, browser, ctx) {
@@ -411,7 +438,8 @@ export async function reconcile(state, browser, ctx) {
         settle(state, sid, ['u']);
     }
     for (const { id, sid } of todo.remove) {
-        await browser.remove(id);
+        // a tab closed only to be rebuilt should not sit in the user's list of closed tabs
+        await browser.remove(id, !state.model[sid].del);
         if (state.model[sid].del) {
             delete state.shadow[sid];
         }

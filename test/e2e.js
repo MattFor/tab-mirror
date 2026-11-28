@@ -42,7 +42,8 @@ function relayItems(name) {
 
 const SNAP = `return (await browser.tabs.query({})).sort((a, b) => a.windowId - b.windowId || a.index - b.index)
     .map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active, op: t.openerTabId ?? null }))`;
-const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length) : null);
+// the name of a test page; an "app" page is the same tab whatever address it gave itself
+const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length).replace(/^(app\w*)-\d+$/, '$1') : null);
 
 async function tabs(inst) {
     return (await rig.run(inst, SNAP)).filter(nameOf);
@@ -87,13 +88,15 @@ async function mirrored(what, check = () => true) {
     });
 }
 
-const tab = (name) => `(await browser.tabs.query({})).find((t) => t.url === ${JSON.stringify(base + name)})`;
+// by page name; an "app" page carries a suffix it gave itself
+const tab = (name) =>
+    `(await browser.tabs.query({})).find((t) => t.url === ${JSON.stringify(base + name)} || t.url.startsWith(${JSON.stringify(`${base}${name}-`)}))`;
 // resolves once the page is loaded, as a person would see it before doing the next thing
 const open = (inst, name, parent) =>
     rig.run(
         inst,
         `const made = await browser.tabs.create({ url: ${JSON.stringify(base + name)}, active: false${parent ? `, openerTabId: ${tab(parent)}.id` : ''} });
-        for (let t = made; t.status !== 'complete' || t.url !== ${JSON.stringify(base + name)}; t = await browser.tabs.get(made.id)) {
+        for (let t = made; t.status !== 'complete' || !t.url.startsWith(${JSON.stringify(base + name)}); t = await browser.tabs.get(made.id)) {
             await new Promise((ok) => setTimeout(ok, 50));
         }
         return made.id`
@@ -102,6 +105,13 @@ const close = (inst, name) => rig.run(inst, `await browser.tabs.remove(${tab(nam
 const update = (inst, name, props) =>
     rig.run(inst, `await browser.tabs.update(${tab(name)}.id, ${JSON.stringify(props)})`);
 const hits = (name) => rig.hits[name] ?? 0;
+// go somewhere the way a person does: in the tab in front of the window they are at
+async function go(inst, name, to) {
+    rig.focus(inst);
+    await update(inst, name, { active: true });
+    await sleep(500);
+    await update(inst, name, { url: base + to });
+}
 const has = (name) => (v) => v.some((line) => line.replace(/^P /, '').split(' < ')[0] === name);
 
 async function step(name, fn) {
@@ -194,10 +204,15 @@ async function main() {
         await open('A', 'n2', 'n1');
         await open('B', 'm1');
         await mirrored('n2 under n1, m1 on both', (v) => v.includes('n2 < n1') && has('m1')(v));
-        await update('A', 'n1', { url: `${base}n1b` });
+        await go('A', 'n1', 'n1b');
         await mirrored('n1 became n1b and kept its child', (v) => v.includes('n2 < n1b') && !has('n1')(v));
         assert.deepEqual([hits('n1'), hits('n2'), hits('m1'), hits('n1b')], [1, 1, 1, 1]);
         assert.ok((await tabs('B')).find((t) => nameOf(t) === 'n1b').unloaded);
+        const closed = await rig.run(
+            'B',
+            `return (await browser.sessions.getRecentlyClosed()).map((c) => c.tab?.url ?? '')`
+        );
+        assert.ok(!closed.some((url) => /\/p\/n[12]$/.test(url)), 'a rebuilt tab was left in the list of closed tabs');
     });
 
     await step('pin, unpin, reorder, close', async () => {
@@ -220,7 +235,7 @@ async function main() {
         await rig.run('A', `await browser.tabs.move(${tab('c1')}.id, { index: ${parent.index} })`);
         await mirrored('c1 is a root again', (v) => v.includes('c1') && v.includes('c2 < n1b'));
         await close('A', 'n1b');
-        await mirrored('parent closed, child kept', (v) => v.includes('c2') && !has('n1b')(v));
+        await mirrored('parent closed, child kept in its place', (v) => v.at(-1) === 'c2' && !has('n1b')(v));
     });
 
     await step('tabs the tree extension closes as a side effect come back instead of spreading', async () => {
@@ -269,9 +284,7 @@ async function main() {
         await mirrored('x1 on both', has('x1'));
         await update('B', 'x1', { active: true });
         await until('B loaded x1', async () => hits('x1') === 2);
-        rig.focus('A');
-        await sleep(1000);
-        await update('A', 'x1', { url: `${base}x2` });
+        await go('A', 'x1', 'x2');
         await sleep(7000);
         assert.ok(has('x1')(await view('B')) && hits('x2') === 1, 'B followed although nobody was there');
         rig.focus('B');
@@ -282,6 +295,61 @@ async function main() {
             'the tab in front was replaced instead of following'
         );
     });
+
+    await step('a pinned page that changes its own address on loading does not disturb the other machine', async () => {
+        const id = await open('A', 'app');
+        await update('A', 'app', { pinned: true });
+        await mirrored('app pinned on both', (v) => v.includes('P app'));
+        const address = (await tabs('A')).find((t) => t.id === id).url;
+        const record = () => relayItems('A').find((it) => it.u === address);
+        assert.ok(/app-\d+$/.test(address) && record());
+        await rig.quit('B');
+        rig.launch('B');
+        await until(
+            'B loaded its pinned copy',
+            async () => hits('app') + Object.keys(rig.hits).filter((n) => /^app-/.test(n)).length >= 2
+        );
+        rig.focus('B');
+        await update('B', 'app', { active: true });
+        await sleep(8000);
+        const mine = (await tabs('A')).find((t) => t.id === id);
+        assert.ok(
+            mine && !mine.unloaded && mine.url === address && record(),
+            'the other machine swapped or repointed a running tab'
+        );
+        assert.notEqual((await tabs('B')).find((t) => nameOf(t) === 'app').url, address);
+    });
+
+    await step(
+        'opening an unloaded copy sends nothing; going somewhere does, and a loaded tab follows when looked at',
+        async () => {
+            const id = await open('A', 'app2');
+            await mirrored('app2 on both', has('app2'));
+            const address = (await tabs('A')).find((t) => t.id === id).url;
+            rig.focus('B');
+            await update('B', 'app2', { active: true });
+            await until('B loaded its copy', async () => !(await tabs('B')).find((t) => nameOf(t) === 'app2').unloaded);
+            await sleep(7000);
+            assert.ok(
+                relayItems('A').some((it) => it.u === address),
+                'a page finding its feet was taken for the user going somewhere'
+            );
+            await go('B', 'app2', 'there');
+            await until('the record points to the new page', async () =>
+                relayItems('A').some((it) => it.u === `${base}there`)
+            );
+            await sleep(3000);
+            const mine = (await tabs('A')).find((t) => t.id === id);
+            assert.ok(
+                mine && !mine.unloaded && mine.url === address,
+                'a loaded tab was swapped or sent somewhere with nobody looking'
+            );
+            rig.focus('A');
+            await rig.run('A', `await browser.tabs.update(${id}, { active: true })`);
+            await mirrored('A followed when looked at', has('there'));
+            assert.equal((await tabs('A')).find((t) => nameOf(t) === 'there').id, id);
+        }
+    );
 
     for (const [inst, other, how] of [
         ['B', 'A', 'menu'],

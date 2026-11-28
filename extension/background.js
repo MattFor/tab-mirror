@@ -7,6 +7,7 @@ const QUIET = 1000; // the tree extension reacts to our changes; do not read tho
 const START_QUIET = 2000; // session restore is over when no tab appeared for this long
 const PRESENT_IDLE = 60; // seconds without input before nobody is looking
 const RELAY_SILENCE = 45000;
+const SETTLE = 5000; // a page that just loaded may still redirect itself
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const sidOf = new Map(); // tab id -> sid
@@ -15,6 +16,8 @@ const ours = new Set(); // tab ids we are closing ourselves
 const fragile = new Map(); // tab id -> until when its closing counts as a side effect of ours
 const pending = new Map(); // tabs that seem to have lost their parent, see capture()
 const hadOpener = new Set(); // tab ids seen with an opener since the browser started
+const navigated = new Set(); // tab ids whose address changed while someone was looking at them
+const settling = new Map(); // tab id -> until when a new address is the page finding its feet
 let cfg;
 let base;
 let state;
@@ -44,6 +47,8 @@ function unbind(id) {
     const sid = sidOf.get(id);
     sidOf.delete(id);
     hadOpener.delete(id);
+    navigated.delete(id);
+    settling.delete(id);
     if (tabOf.get(sid) === id) {
         tabOf.delete(sid);
     }
@@ -107,12 +112,16 @@ async function scan() {
         .map((t) => ({
             sid: sidOf.get(t.id),
             u: SYNCABLE.test(t.url) && t.status === 'complete' ? t.url : null,
+            user: navigated.has(t.id),
             t: t.title,
             pin: t.pinned,
             par: parentOf(t),
             win: t.windowId
         }));
     const changed = capture(state, local, { now: Date.now(), order: !state.frozen, pending });
+    for (const t of tabs.filter((tab) => tab.status === 'complete')) {
+        navigated.delete(t.id);
+    }
     if (changed.length) {
         save();
         await push(changed);
@@ -128,12 +137,13 @@ const view = {
             sid: sidOf.get(t.id) ?? null,
             win: t.windowId,
             active: t.active,
+            loaded: !t.discarded,
             pin: t.pinned,
             par: parentOf(t)
         }));
     },
 
-    async remove(id) {
+    async remove(id, forget) {
         // the tree extension may close the children of a folded parent along with it
         const tabs = await browser.tabs.query({});
         const under = (t) =>
@@ -145,9 +155,15 @@ const view = {
         unbind(id);
         await browser.tabs.remove(id).catch(() => {});
         await sleep(150);
+        const gone = tabs.find((t) => t.id === id);
+        const [last] = forget && gone ? await browser.sessions.getRecentlyClosed({ maxResults: 1 }) : [];
+        if (last?.tab && last.tab.url === gone.url && last.tab.windowId === gone.windowId) {
+            await browser.sessions.forgetClosedTab(last.tab.windowId, last.tab.sessionId).catch(() => {});
+        }
     },
 
     async navigate(id, url) {
+        settling.set(id, Infinity);
         await browser.tabs.update(id, { url }).catch(() => {});
     },
 
@@ -310,7 +326,26 @@ function listen() {
     browser.tabs.onMoved.addListener(scanSoon);
     browser.tabs.onAttached.addListener(scanSoon);
     browser.tabs.onDetached.addListener(scanSoon);
-    browser.tabs.onUpdated.addListener(scanSoon, { properties: ['url', 'status', 'pinned'] });
+    browser.tabs.onUpdated.addListener(
+        (id, change, tab) => {
+            // A tab that was just woken, or sent somewhere by us, may redirect itself: only what
+            // happens after it came to rest, in front of someone, is the user going somewhere.
+            if (change.discarded === false) {
+                settling.set(id, Infinity);
+            }
+            if (change.status === 'complete' && settling.get(id) === Infinity) {
+                settling.set(id, Date.now() + SETTLE);
+            }
+            if (change.url && tab.active && !(settling.get(id) > Date.now())) {
+                present().then((there) => there && navigated.add(id));
+            }
+            if (change.discarded && held) {
+                applySoon(); // an unloaded tab can take the address it was held back from
+            }
+            scanSoon();
+        },
+        { properties: ['url', 'status', 'pinned', 'discarded'] }
+    );
     browser.tabs.onRemoved.addListener((id, info) => {
         const sid = unbind(id);
         // a closing window is not the user closing tabs, and quitting must never empty the other machine
@@ -358,6 +393,10 @@ async function start() {
     state = (await browser.storage.local.get('state')).state ?? fresh;
     online(false);
     await sessionRestored();
+    // what the browser loaded by itself at start-up (pinned tabs, the tab in front) settles too
+    for (const tab of (await readTabs()).filter((t) => !t.discarded)) {
+        settling.set(tab.id, tab.status === 'complete' ? Date.now() + SETTLE : Infinity);
+    }
     listen();
     connect();
 }

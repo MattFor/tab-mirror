@@ -5,7 +5,9 @@ Keeps the open tabs of two Firefox-based browsers the same in real time, through
 ## Features
 
 - A tab opened, closed, navigated, pinned, moved or nested on one machine changes the same way on the other, usually within a few seconds.
-- Mirrored tabs are created unloaded: the other machine fetches nothing until you open the tab there.
+- Mirrored tabs are created unloaded: the mirror itself never fetches a page. (The browser loads pinned tabs at every start, mirrored or not.)
+- A page that changes its own address in the background, like a web app or a login redirect, is not sent. Only the tab you are looking at can send a new address.
+- A loaded tab is never swapped out when its address changes on the other machine: it keeps running and follows when you look at it.
 - Works with [Sidebery](https://github.com/mbnuqw/sidebery): nesting is read from and written through the opener of each tab, and a branch is rebuilt rather than dragged apart.
 - Quitting the browser, closing a window or a crash closes nothing on the other machine. Only closing a tab does.
 - Changes made while the machines cannot reach each other are merged when they can; for the same tab the later change wins.
@@ -47,6 +49,7 @@ Tabs of normal windows that show an `http` or `https` page: address, title, pinn
 
 - Both machines must be on at the same time at some point for changes to cross. Whatever one did alone arrives when they meet.
 - The tab you are looking at is never replaced under you. If the other machine navigates it, it follows when you are at this machine, and a change to its place in the tree waits until you switch tabs.
+- A loaded tab that follows goes to the other machine's address the moment you select it, so anything typed into its old page and not saved is gone.
 - A tab re-nested on one machine is closed and reopened unloaded on the other, because an extension can only set a tab's parent when creating it.
 - Tabs of a second window are mirrored into the other machine's main window. Closing that window leaves them open elsewhere, and they return at the next start.
 - A tab closed on one machine while the other was away for more than 30 days comes back.

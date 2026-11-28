@@ -144,7 +144,11 @@ export async function startRig() {
             const name = decodeURIComponent(url.pathname.slice(3));
             hits[name] = (hits[name] ?? 0) + 1;
             res.writeHead(200, { 'content-type': 'text/html' });
-            res.end(`<!doctype html><title>${name}</title><p>${name}</p>`);
+            // an "app" page gives itself a new address on every load, as web apps and logins do
+            const wander = name.startsWith('app')
+                ? `<script>history.replaceState(null, '', location.pathname.replace(/(-\\d+)?$/, '-' + Date.now()))</script>`
+                : '';
+            res.end(`<!doctype html><title>${name}</title><p>${name}</p>${wander}`);
         } else {
             res.writeHead(404).end();
         }
