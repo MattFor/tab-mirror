@@ -1,0 +1,12 @@
+.idea
+.vscode
+*.swp
+*~
+
+__pycache__
+.ruff_cache
+node_modules
+
+# built per machine: holds the relay token
+dist/
+extension/config.json

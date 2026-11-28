@@ -1,0 +1,5 @@
+{
+  "relay": "http://127.0.0.1:47800",
+  "token": "the token from ~/.config/tab-mirror/relay.json",
+  "firstRun": null
+}

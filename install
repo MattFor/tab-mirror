@@ -1,0 +1,65 @@
+#!/bin/sh
+# Sets this machine up: relay config, relay autostart (started now), and the extension package.
+#   ./install [--tailnet] [--peer NAME] [--token TOKEN] [--first-run replace-pinned]
+# --tailnet   also listen on this machine's tailnet address, for the other machine's relay
+# --peer      tailscale name of the machine whose relay this one follows
+# --token     the shared secret; made up on the first machine, passed in on the second
+set -eu
+cd "$(dirname "$0")"
+here=$PWD
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/tab-mirror/relay.json
+state=${XDG_STATE_HOME:-$HOME/.local/state}/tab-mirror
+port=47800 tailnet=false peer=null token='' first=null
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --tailnet) tailnet=true ;;
+        --peer) peer="\"$2\"" && shift ;;
+        --token) token=$2 && shift ;;
+        --first-run) first="\"$2\"" && shift ;;
+        *) echo "unknown option: $1" >&2 && exit 2 ;;
+    esac
+    shift
+done
+
+mkdir -p "$(dirname "$conf")" "$state" dist
+if [ ! -f "$conf" ]; then
+    [ -n "$token" ] || token=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+    (umask 077 && printf '{"token": "%s", "port": %s, "tailnet": %s, "peer": %s}\n' "$token" "$port" "$tailnet" "$peer" >"$conf")
+    echo "Wrote $conf"
+fi
+token=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$conf")
+port=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["port"])' "$conf")
+
+# paths are written relative to $HOME so the entry is the same on every machine
+home() {
+    # shellcheck disable=SC2016  # $HOME is meant to reach the entry unexpanded
+    case $1 in
+        "$HOME"/*) printf '$HOME/%s' "${1#"$HOME"/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+start="exec python3 \"$(home "$here")/relay/relay.py\" >>\"$(home "$state")/relay.log\" 2>&1"
+mkdir -p "$HOME/.config/autostart"
+cat >"$HOME/.config/autostart/tab-mirror-relay.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Tab Mirror relay
+Comment=Passes tab changes between this browser and the other machine
+Exec=sh -c "$(printf '%s' "$start" | sed 's/[\\"$`]/\\\\&/g')"
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+DESKTOP
+pkill -f '[t]ab-mirror/relay/relay.py' || true
+setsid sh -c "$start" </dev/null >/dev/null 2>&1 &
+echo "Relay started on port $port (autostart: ~/.config/autostart/tab-mirror-relay.desktop)"
+
+stage=$(mktemp -d)
+cp -r extension/. "$stage"
+rm -f "$stage/config.example.json"
+printf '{"relay": "http://127.0.0.1:%s", "token": "%s", "firstRun": %s}\n' "$port" "$token" "$first" >"$stage/config.json"
+rm -f dist/tab-mirror.xpi
+(cd "$stage" && zip -qr "$here/dist/tab-mirror.xpi" .)
+rm -r "$stage"
+echo "Built dist/tab-mirror.xpi: open it in the browser to install it (waterfox dist/tab-mirror.xpi)"

@@ -1,0 +1,327 @@
+// End-to-end: two Waterfox instances with real Sidebery, a relay each (B's follows A's), driven
+// through the test driver extension. Needs Waterfox, Sidebery in a local profile, xlab and python3.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { buildXpi, root, sleep, startRig } from './rig.js';
+
+const ID = 'tab-mirror@mattfor.com';
+const TOKEN = 'e2e';
+const rig = await startRig();
+const base = rig.page('');
+const relays = {};
+const ports = {};
+
+const freePort = () =>
+    new Promise((ok) => {
+        const s = net.createServer().listen(0, '127.0.0.1', () => {
+            const { port } = s.address();
+            s.close(() => ok(port));
+        });
+    });
+
+function relayUp(name) {
+    const dir = path.join(rig.work, `relay-${name}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const peer = name === 'B' ? `http://127.0.0.1:${ports.A}` : null;
+    fs.writeFileSync(
+        path.join(dir, 'relay.json'),
+        JSON.stringify({ token: TOKEN, port: ports[name], tailnet: false, peer })
+    );
+    const log = fs.openSync(path.join(dir, 'log'), 'a');
+    const env = { ...process.env, TAB_MIRROR_CONFIG: path.join(dir, 'relay.json'), XDG_STATE_HOME: dir };
+    relays[name] = spawn('python3', [path.join(root, 'relay/relay.py')], { env, stdio: ['ignore', log, log] });
+}
+
+function relayItems(name) {
+    const file = path.join(rig.work, `relay-${name}`, 'tab-mirror/state.json');
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+}
+
+const SNAP = `return (await browser.tabs.query({})).sort((a, b) => a.windowId - b.windowId || a.index - b.index)
+    .map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active, op: t.openerTabId ?? null }))`;
+const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length) : null);
+
+async function tabs(inst) {
+    return (await rig.run(inst, SNAP)).filter(nameOf);
+}
+
+async function view(inst) {
+    const all = await tabs(inst);
+    const byId = new Map(all.map((t) => [t.id, t]));
+    // Sidebery marks a root by pointing its opener at itself
+    return all.map(
+        (t) =>
+            `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.op) && t.op !== t.id ? ` < ${nameOf(byId.get(t.op))}` : ''}`
+    );
+}
+
+async function until(what, check, ms = 45000) {
+    const end = Date.now() + ms;
+    let last;
+    while (Date.now() < end) {
+        try {
+            last = await check();
+            if (last === true) {
+                return;
+            }
+        } catch (e) {
+            last = String(e);
+        }
+        await sleep(500);
+    }
+    throw new Error(`timed out: ${what}${typeof last === 'string' ? `\n${last}` : ''}`);
+}
+
+// Both browsers show the same mirrored tabs, twice in a row, and `check` holds for that view.
+async function mirrored(what, check = () => true) {
+    let before;
+    await until(what, async () => {
+        const [a, b] = [await view('A'), await view('B')];
+        const now = JSON.stringify(a);
+        const ok = now === JSON.stringify(b) && check(a) === true && now === before;
+        before = now;
+        return ok || `A: ${JSON.stringify(a)}\nB: ${JSON.stringify(b)}`;
+    });
+}
+
+const tab = (name) => `(await browser.tabs.query({})).find((t) => t.url === ${JSON.stringify(base + name)})`;
+// resolves once the page is loaded, as a person would see it before doing the next thing
+const open = (inst, name, parent) =>
+    rig.run(
+        inst,
+        `const made = await browser.tabs.create({ url: ${JSON.stringify(base + name)}, active: false${parent ? `, openerTabId: ${tab(parent)}.id` : ''} });
+        for (let t = made; t.status !== 'complete' || t.url !== ${JSON.stringify(base + name)}; t = await browser.tabs.get(made.id)) {
+            await new Promise((ok) => setTimeout(ok, 50));
+        }
+        return made.id`
+    );
+const close = (inst, name) => rig.run(inst, `await browser.tabs.remove(${tab(name)}.id)`);
+const update = (inst, name, props) =>
+    rig.run(inst, `await browser.tabs.update(${tab(name)}.id, ${JSON.stringify(props)})`);
+const hits = (name) => rig.hits[name] ?? 0;
+const has = (name) => (v) => v.some((line) => line.replace(/^P /, '').split(' < ')[0] === name);
+
+async function step(name, fn) {
+    const t0 = Date.now();
+    try {
+        await fn();
+        console.log(`ok    ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+    } catch (e) {
+        console.log(`FAIL  ${name}\n${e.stack ?? e}`);
+        for (const inst of ['A', 'B']) {
+            console.log(`${inst}: ${JSON.stringify(await view(inst).catch(String))}`);
+            try {
+                rig.shot(inst, path.join(process.env.E2E_OUT ?? rig.work, `fail-${inst}.png`));
+            } catch {
+                // the browser may be gone
+            }
+        }
+        throw e;
+    }
+}
+
+async function main() {
+    ports.A = await freePort();
+    ports.B = await freePort();
+    const xpi = (inst, firstRun) =>
+        buildXpi(path.join(root, 'extension'), path.join(rig.work, `tab-mirror-${inst}.xpi`), {
+            'config.json': JSON.stringify({ relay: `http://127.0.0.1:${ports[inst]}`, token: TOKEN, firstRun })
+        });
+
+    await step('two sessions like the real ones: 30 tabs with 24 pinned, 25 with 11 pinned', async () => {
+        rig.launch('A');
+        rig.launch('B');
+        for (const [inst, total, pinned] of [
+            ['A', 30, 24],
+            ['B', 25, 11]
+        ]) {
+            const names = Array.from(
+                { length: total },
+                (_, i) => `${inst.toLowerCase()}${String(i + 1).padStart(2, '0')}`
+            );
+            for (const name of names) {
+                await open(inst, name, name === 'a26' ? 'a25' : null);
+                if (names.indexOf(name) < pinned) {
+                    await update(inst, name, { pinned: true });
+                }
+            }
+            await until(`${inst} has ${total} tabs`, async () => (await tabs(inst)).length === total);
+        }
+        assert.ok((await view('A')).includes('a26 < a25'));
+        await sleep(3000);
+        await rig.quit('A');
+        await rig.quit('B');
+    });
+
+    await step(
+        'first sync: every tab stays, the pinned set of A replaces the one of B, nothing is loaded',
+        async () => {
+            rig.install('A', ID, xpi('A', null));
+            rig.install('B', ID, xpi('B', 'replace-pinned'));
+            // an extension copied into a profile is registered at the first start and runs from the second
+            for (const inst of ['A', 'B']) {
+                rig.launch(inst);
+                await until(`${inst} registered the extension`, async () => (await rig.run(inst, 'return 1')) === 1);
+                await sleep(3000);
+                await rig.quit(inst);
+            }
+            rig.launch('A');
+            rig.launch('B');
+            await until('both back', async () => (await tabs('A')).length === 30 && (await tabs('B')).length === 25);
+            await sleep(8000);
+            assert.equal((await tabs('B')).length, 25, 'nothing may happen before the relay is reachable');
+            const loaded = JSON.stringify(rig.hits);
+            relayUp('A');
+            relayUp('B');
+            await mirrored('44 tabs on both', (v) => v.length === 44);
+            const v = await view('A');
+            assert.deepEqual(
+                v.slice(0, 24),
+                Array.from({ length: 24 }, (_, i) => `P a${String(i + 1).padStart(2, '0')}`)
+            );
+            assert.ok(v.includes('a26 < a25') && has('b12')(v) && has('b25')(v) && !has('b01')(v) && !has('b11')(v));
+            assert.equal(JSON.stringify(rig.hits), loaded, 'a page was fetched during the first sync');
+            assert.equal(relayItems('A').filter((it) => !it.del).length, 44);
+        }
+    );
+
+    await step('open, nest, navigate: the other side follows without fetching anything', async () => {
+        await open('A', 'n1');
+        await mirrored('n1 on both', has('n1'));
+        await open('A', 'n2', 'n1');
+        await open('B', 'm1');
+        await mirrored('n2 under n1, m1 on both', (v) => v.includes('n2 < n1') && has('m1')(v));
+        await update('A', 'n1', { url: `${base}n1b` });
+        await mirrored('n1 became n1b and kept its child', (v) => v.includes('n2 < n1b') && !has('n1')(v));
+        assert.deepEqual([hits('n1'), hits('n2'), hits('m1'), hits('n1b')], [1, 1, 1, 1]);
+        assert.ok((await tabs('B')).find((t) => nameOf(t) === 'n1b').unloaded);
+    });
+
+    await step('pin, unpin, reorder, close', async () => {
+        await update('A', 'm1', { pinned: true });
+        await mirrored('m1 pinned', (v) => v.includes('P m1'));
+        await update('B', 'm1', { pinned: false });
+        await mirrored('m1 unpinned', (v) => v.includes('m1'));
+        const first = (await rig.run('A', SNAP)).filter((t) => t.pin).length;
+        await rig.run('A', `await browser.tabs.move(${tab('m1')}.id, { index: ${first} })`);
+        await mirrored('m1 first after the pinned tabs', (v) => v[24] === 'm1');
+        await close('A', 'n2');
+        await mirrored('n2 closed', (v) => !has('n2')(v));
+    });
+
+    await step('un-nest, and closing a parent whose children stay', async () => {
+        await open('A', 'c1', 'n1b');
+        await open('A', 'c2', 'n1b');
+        await mirrored('two children', (v) => v.includes('c1 < n1b') && v.includes('c2 < n1b'));
+        const parent = (await rig.run('A', SNAP)).find((t) => nameOf(t) === 'n1b');
+        await rig.run('A', `await browser.tabs.move(${tab('c1')}.id, { index: ${parent.index} })`);
+        await mirrored('c1 is a root again', (v) => v.includes('c1') && v.includes('c2 < n1b'));
+        await close('A', 'n1b');
+        await mirrored('parent closed, child kept', (v) => v.includes('c2') && !has('n1b')(v));
+    });
+
+    await step('tabs the tree extension closes as a side effect come back instead of spreading', async () => {
+        await open('A', 'q1');
+        await open('A', 'q2', 'q1');
+        await mirrored('q2 under q1', (v) => v.includes('q2 < q1'));
+        // on B, stand in for Sidebery closing the children of a folded parent
+        await rig.run(
+            'B',
+            `const parent = ${tab('q1')}.id, child = ${tab('q2')}.id;
+            browser.tabs.onRemoved.addListener(function gone(id) {
+                if (id === parent) { browser.tabs.onRemoved.removeListener(gone); browser.tabs.remove(child); }
+            });`
+        );
+        await close('A', 'q1');
+        await mirrored('q1 closed, q2 on both', (v) => v.includes('q2') && !has('q1')(v));
+    });
+
+    await step('changes made on both sides while cut off meet after reconnecting', async () => {
+        relays.A.kill();
+        await sleep(1000);
+        await open('A', 'o1');
+        await open('B', 'o2');
+        await close('B', 'm1');
+        await sleep(4000);
+        assert.ok(!has('o2')(await view('A')) && !has('o1')(await view('B')));
+        relayUp('A');
+        await mirrored('o1 and o2 on both, m1 gone', (v) => has('o1')(v) && has('o2')(v) && !has('m1')(v));
+    });
+
+    await step('a second window: its tabs are mirrored, closing the window closes nothing elsewhere', async () => {
+        const win = await rig.run(
+            'B',
+            `return (await browser.windows.create({ url: ${JSON.stringify(`${base}w1`)} })).id`
+        );
+        await mirrored('w1 on both', has('w1'));
+        await rig.run('B', `await browser.windows.remove(${win})`);
+        await sleep(6000);
+        assert.ok(has('w1')(await view('A')), 'closing a window closed a tab on the other machine');
+        await close('A', 'w1');
+        await until('w1 gone from A', async () => !has('w1')(await view('A')));
+    });
+
+    await step('a tab that is open in front on the other machine waits until someone is there', async () => {
+        await open('A', 'x1');
+        await mirrored('x1 on both', has('x1'));
+        await update('B', 'x1', { active: true });
+        await until('B loaded x1', async () => hits('x1') === 2);
+        rig.focus('A');
+        await sleep(1000);
+        await update('A', 'x1', { url: `${base}x2` });
+        await sleep(7000);
+        assert.ok(has('x1')(await view('B')) && hits('x2') === 1, 'B followed although nobody was there');
+        rig.focus('B');
+        await mirrored('x2 on both', (v) => has('x2')(v) && !has('x1')(v));
+        const followed = (await tabs('B')).find((t) => nameOf(t) === 'x2');
+        assert.ok(
+            followed.active && !followed.unloaded && hits('x2') === 2,
+            'the tab in front was replaced instead of following'
+        );
+    });
+
+    for (const [inst, other, how] of [
+        ['B', 'A', 'menu'],
+        ['A', 'B', 'SIGTERM'],
+        ['B', 'A', 'SIGKILL']
+    ]) {
+        await step(`${inst} quits (${how}): ${other} keeps every tab, and ${inst} comes back the same`, async () => {
+            const before = await view(other);
+            await rig.quit(inst, how);
+            await sleep(6000);
+            assert.deepEqual(await view(other), before);
+            rig.launch(inst);
+            await mirrored(`${inst} back`, (v) => JSON.stringify(v) === JSON.stringify(before));
+            assert.equal(new Set(before).size, before.length, 'duplicate tabs');
+        });
+    }
+
+    await step('at rest nothing is exchanged and nothing is fetched', async () => {
+        await sleep(8000);
+        const top = () => Math.max(...relayItems('A').map((it) => it.v[0]));
+        const [v0, h0] = [top(), JSON.stringify(rig.hits)];
+        await sleep(15000);
+        assert.equal(top(), v0, 'records kept changing');
+        assert.equal(JSON.stringify(rig.hits), h0);
+    });
+}
+
+let failed = false;
+try {
+    await main();
+} catch {
+    failed = true;
+}
+for (const proc of Object.values(relays)) {
+    proc.kill();
+}
+if (process.env.E2E_OUT) {
+    for (const name of fs.readdirSync(rig.work).filter((n) => /\.log$|^relay-/.test(n))) {
+        fs.cpSync(path.join(rig.work, name), path.join(process.env.E2E_OUT, name), { recursive: true });
+    }
+}
+await rig.stop();
+process.exit(failed ? 1 : 0);

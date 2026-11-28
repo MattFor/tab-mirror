@@ -1,0 +1,413 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { arrange, capture, merge, reconcile, tombstone, tree } from '../extension/core.js';
+
+// A browser with Sidebery's tree rules (ported from its updateTabsTree), enough to catch a plan
+// that would make Sidebery re-parent tabs behind our back.
+class FakeBrowser {
+    constructor(name) {
+        this.name = name;
+        this.list = [];
+        this.seq = 0;
+        this.state = { client: name, clock: 0, model: {}, shadow: {}, frozen: false };
+        this.pending = new Map();
+        this.now = 0;
+    }
+
+    byId(id) {
+        return this.list.find((t) => t.id === id);
+    }
+
+    retree() {
+        const lvl = new Map();
+        this.list.forEach((tab, i) => {
+            const parent = tab.pin ? undefined : this.list.slice(0, i).find((t) => t.id === tab.par && !t.pin);
+            if (!parent) {
+                tab.par = null;
+                lvl.set(tab.id, 0);
+                return;
+            }
+            lvl.set(tab.id, lvl.get(parent.id) + 1);
+            const prev = this.list[i - 1];
+            if (prev.id !== tab.par && lvl.get(prev.id) < lvl.get(tab.id)) {
+                for (let j = i - 1; this.list[j].id !== parent.id; j--) {
+                    this.list[j].par = parent.id;
+                    lvl.set(this.list[j].id, lvl.get(tab.id));
+                }
+            }
+        });
+    }
+
+    branchEnd(id) {
+        const inBranch = (t) => {
+            for (let p = t.par; p !== null; p = this.byId(p).par) {
+                if (p === id) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        let end = this.list.findIndex((t) => t.id === id);
+        while (end + 1 < this.list.length && inBranch(this.list[end + 1])) {
+            end++;
+        }
+        return end;
+    }
+
+    // what the user does
+    open(u, parentId = null, sid = null) {
+        const tab = { id: ++this.seq, sid, u, t: `title of ${u}`, pin: false, par: parentId, active: false };
+        const at = parentId === null ? this.list.length : this.branchEnd(parentId) + 1;
+        this.list.splice(at, 0, tab);
+        this.retree();
+        return tab.id;
+    }
+
+    close(id, byUser = true) {
+        const tab = this.byId(id);
+        for (const t of this.list) {
+            if (t.par === id) {
+                t.par = tab.par;
+            }
+        }
+        this.list.splice(this.list.indexOf(tab), 1);
+        this.retree();
+        if (byUser && tab.sid) {
+            tombstone(this.state, tab.sid, this.now);
+        }
+    }
+
+    setPin(id, pinned) {
+        const tab = this.byId(id);
+        for (const t of this.list) {
+            if (t.par === id) {
+                t.par = tab.par;
+            }
+        }
+        this.list.splice(this.list.indexOf(tab), 1);
+        tab.pin = pinned;
+        tab.par = null;
+        this.list.splice(this.list.filter((t) => t.pin).length, 0, tab);
+        this.retree();
+    }
+
+    // the user drags a whole branch: before root tab `beforeId`, or to the end
+    dragBranch(id, beforeId = null) {
+        const start = this.list.findIndex((t) => t.id === id);
+        const block = this.list.splice(start, this.branchEnd(id) - start + 1);
+        block[0].par = null;
+        const at = beforeId === null ? this.list.length : this.list.findIndex((t) => t.id === beforeId);
+        this.list.splice(at, 0, ...block);
+        this.retree();
+    }
+
+    nest(id, parentId) {
+        const start = this.list.findIndex((t) => t.id === id);
+        const block = this.list.splice(start, this.branchEnd(id) - start + 1);
+        block[0].par = parentId;
+        this.list.splice(this.branchEnd(parentId) + 1, 0, ...block);
+        this.retree();
+    }
+
+    // what the extension sees and does
+    sidOf(id) {
+        return id === null ? null : (this.byId(id)?.sid ?? null);
+    }
+
+    async tabs() {
+        return this.list.map((t) => ({
+            id: t.id,
+            sid: t.sid,
+            win: 1,
+            active: t.active,
+            pin: t.pin,
+            par: this.sidOf(t.par)
+        }));
+    }
+
+    async remove(id) {
+        this.close(id, false);
+    }
+
+    async navigate(id, url) {
+        this.byId(id).u = url;
+    }
+
+    async create(it, win, parentId) {
+        return this.open(it.u, parentId, it.sid);
+    }
+
+    async pin(id, pinned) {
+        this.setPin(id, pinned);
+    }
+
+    async moveAfter(id, prevId, pinned) {
+        const tab = this.byId(id);
+        assert.ok(!this.list.some((t) => t.par === id), `${this.name}: moved a tab that has children`);
+        this.list.splice(this.list.indexOf(tab), 1);
+        const at =
+            prevId === null
+                ? pinned
+                    ? 0
+                    : this.list.filter((t) => t.pin).length
+                : this.list.indexOf(this.byId(prevId)) + 1;
+        this.list.splice(at, 0, tab);
+        this.retree();
+    }
+
+    scan() {
+        for (const t of this.list) {
+            t.sid ??= `${this.name}${t.id}`;
+        }
+        const local = this.list.map((t) => ({
+            sid: t.sid,
+            u: t.u,
+            t: t.t,
+            pin: t.pin,
+            par: this.sidOf(t.par),
+            win: 1
+        }));
+        const opts = { now: this.now, order: !this.state.frozen, pending: this.pending };
+        return capture(this.state, local, opts);
+    }
+
+    view() {
+        return this.list.map((t) => `${t.pin ? 'P ' : ''}${t.u}${t.par === null ? '' : ` < ${this.byId(t.par).u}`}`);
+    }
+}
+
+// One relay hop each way until nothing changes; fails on ping-pong. Returns true when a browser
+// is holding something back for the tab being looked at.
+async function sync(a, b, present = true) {
+    for (let round = 0; round < 12; round++) {
+        let moved = 0;
+        let held = false;
+        for (const [from, to] of [
+            [a, b],
+            [b, a]
+        ]) {
+            from.now = to.now += 5000;
+            moved += from.scan().length;
+            const sent = structuredClone(Object.values(from.state.model));
+            moved += merge(to.state, sent).length;
+            moved += to.scan().length;
+            const todo = await reconcile(to.state, to, { present, mainWin: 1 });
+            held ||= todo.unsafe || todo.stale;
+            moved += to.scan().length;
+        }
+        if (!moved) {
+            return held;
+        }
+    }
+    assert.fail('the two browsers never stopped exchanging changes');
+}
+
+function same(a, b) {
+    assert.deepEqual(b.view(), a.view());
+}
+
+test('merge keeps the newer record and drops what is malformed', () => {
+    const state = { client: 'x', clock: 0, model: {}, shadow: {} };
+    const good = { sid: 's1', u: 'https://a.example/', t: 'A', pin: false, par: null, pos: 1, v: [3, 'a'] };
+    assert.deepEqual(merge(state, [good, { ...good, sid: 's2', u: 'javascript:alert(1)' }, { sid: 's3' }, null]), [
+        's1'
+    ]);
+    assert.equal(state.clock, 3);
+    assert.deepEqual(merge(state, [{ ...good, u: 'https://old.example/', v: [2, 'z'] }]), []);
+    assert.deepEqual(merge(state, [{ sid: 's1', del: true, d: 5, v: [3, 'b'] }]), ['s1']);
+    assert.equal(arrange(state.model).order.length, 0);
+});
+
+test('tabs added on both machines at once never come between a parent and its child', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    a.open('https://a.example/1');
+    await sync(a, b);
+    const parent = a.open('https://a.example/parent');
+    a.open('https://a.example/child', parent);
+    b.open('https://b.example/x');
+    b.open('https://b.example/y');
+    await sync(a, b);
+    same(a, b);
+    assert.ok(a.view().includes('https://a.example/child < https://a.example/parent'));
+});
+
+test('a browser that joins puts its own tabs after the ones already mirrored', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    [1, 2, 3].forEach((n) => a.open(`https://a.example/${n}`));
+    [1, 2].forEach((n) => b.open(`https://b.example/${n}`));
+    a.scan();
+    merge(b.state, structuredClone(Object.values(a.state.model)));
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(
+        a.view(),
+        [1, 2, 3].map((n) => `https://a.example/${n}`).concat([1, 2].map((n) => `https://b.example/${n}`))
+    );
+});
+
+test('tree keeps a parent only where the list is a depth-first walk', () => {
+    const seq = [
+        { sid: 'a', par: null },
+        { sid: 'b', par: 'a' },
+        { sid: 'c', par: 'b' },
+        { sid: 'd', par: 'a' },
+        { sid: 'e', par: 'b' },
+        { sid: 'p', par: null, pin: true },
+        { sid: 'f', par: 'p' }
+    ];
+    assert.deepEqual(
+        [...tree(seq)],
+        [
+            ['a', null],
+            ['b', 'a'],
+            ['c', 'b'],
+            ['d', 'a'],
+            ['e', null],
+            ['p', null],
+            ['f', null]
+        ]
+    );
+});
+
+test('a first sync is the union of both browsers', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const root = a.open('https://a.example/1');
+    a.open('https://a.example/2', root);
+    a.setPin(a.open('https://a.example/pin'), true);
+    b.open('https://b.example/1');
+    b.open('https://b.example/2');
+    await sync(a, b);
+    same(a, b);
+    assert.equal(a.list.length, 5);
+});
+
+test('moving one tab changes one record', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const ids = [1, 2, 3, 4, 5].map((n) => a.open(`https://a.example/${n}`));
+    await sync(a, b);
+    a.dragBranch(ids[4], ids[0]);
+    assert.equal(a.scan().length, 1);
+    await sync(a, b);
+    same(a, b);
+});
+
+test('closing, navigating, pinning and nesting carry over', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const ids = [1, 2, 3, 4].map((n) => a.open(`https://a.example/${n}`));
+    await sync(a, b);
+    a.close(ids[1]);
+    a.byId(ids[2]).u = 'https://a.example/3b';
+    a.setPin(ids[3], true);
+    a.nest(ids[2], ids[0]);
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), [
+        'P https://a.example/4',
+        'https://a.example/1',
+        'https://a.example/3b < https://a.example/1'
+    ]);
+});
+
+test('a branch that moves is rebuilt, never dragged tab by tab', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const first = a.open('https://a.example/first');
+    const parent = a.open('https://a.example/parent');
+    a.open('https://a.example/child', parent);
+    a.open('https://a.example/grandchild', a.list[2].id);
+    await sync(a, b);
+    a.dragBranch(parent, first);
+    await sync(a, b);
+    same(a, b);
+});
+
+test('a tab that loses its parent is not believed until it stays that way', () => {
+    const a = new FakeBrowser('a');
+    const parent = a.open('https://a.example/parent');
+    const child = a.open('https://a.example/child', parent);
+    a.scan();
+    const sid = a.byId(child).sid;
+    const local = () => a.list.map((t) => ({ sid: t.sid, u: t.u, t: t.t, pin: t.pin, par: null, win: 1 }));
+    const pending = new Map();
+    assert.deepEqual(capture(a.state, local(), { now: 0, order: true, pending }), []);
+    assert.deepEqual(capture(a.state, local(), { now: 1000, order: true, pending }), []);
+    assert.deepEqual(capture(a.state, local(), { now: 9000, order: true, pending }), [sid]);
+    assert.equal(a.state.model[sid].par, null);
+});
+
+test('the tab being looked at is never replaced; it follows in place only when someone is there', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const id = a.open('https://a.example/1');
+    a.open('https://a.example/2');
+    await sync(a, b);
+    b.list[0].active = true;
+    const kept = b.list[0].id;
+    a.byId(id).u = 'https://a.example/1b';
+    await sync(a, b, false);
+    assert.equal(b.list[0].u, 'https://a.example/1');
+    await sync(a, b, true);
+    assert.equal(b.list[0].u, 'https://a.example/1b');
+    assert.equal(b.list[0].id, kept);
+});
+
+test('random use of both browsers always converges', async () => {
+    let seed = 20261128;
+    const rnd = (n) => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed % n;
+    };
+    for (let run = 0; run < Number(process.env.FUZZ_RUNS ?? 60); run++) {
+        const a = new FakeBrowser('a');
+        const b = new FakeBrowser('b');
+        let n = 0;
+        for (let step = 0; step < 40; step++) {
+            const br = rnd(3) ? a : b;
+            const pick = () => br.list[rnd(br.list.length)];
+            const unpinned = br.list.filter((t) => !t.pin);
+            const op = br.list.length < 3 ? 0 : rnd(9);
+            if (op <= 1) {
+                br.open(`https://x.example/${++n}`, op && unpinned.length ? unpinned[rnd(unpinned.length)].id : null);
+            } else if (op === 2) {
+                br.close(pick().id);
+            } else if (op === 3) {
+                pick().u = `https://x.example/${++n}`;
+            } else if (op === 4) {
+                const tab = pick();
+                br.setPin(tab.id, !tab.pin);
+            } else if (op === 5 && unpinned.length > 1) {
+                const tab = unpinned[rnd(unpinned.length)];
+                const roots = unpinned.filter(
+                    (t) => t.par === null && t.id !== tab.id && br.branchEnd(tab.id) < br.list.indexOf(t)
+                );
+                br.dragBranch(tab.id, roots.length ? roots[rnd(roots.length)].id : null);
+            } else if (op === 6 && unpinned.length > 1) {
+                const tab = unpinned[rnd(unpinned.length)];
+                const start = br.list.indexOf(tab);
+                const outside = unpinned.filter(
+                    (t) => br.list.indexOf(t) < start || br.list.indexOf(t) > br.branchEnd(tab.id)
+                );
+                if (outside.length) {
+                    br.nest(tab.id, outside[rnd(outside.length)].id);
+                }
+            } else if (op === 7) {
+                br.list.forEach((t) => (t.active = false));
+                pick().active = true;
+            }
+            if (rnd(3) === 0 && !(await sync(a, b))) {
+                same(a, b);
+            }
+        }
+        // whoever was being looked at moves on, so nothing stays held back
+        for (const br of [a, b]) {
+            br.list.forEach((t) => (t.active = false));
+        }
+        await sync(a, b);
+        same(a, b);
+    }
+});
