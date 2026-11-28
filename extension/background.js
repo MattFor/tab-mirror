@@ -11,6 +11,8 @@ const SETTLE = 5000; // a page that just loaded may still redirect itself
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const EMPTY = /^(about:(blank|newtab|home)|chrome:\/\/browser\/content\/blanktab\.html)$/;
+// Sidebery; only its fork MattFor/sidebery-fold-api answers questions about folded branches
+const TREE = '{3c078156-979c-498b-8990-85f7987dd929}';
 // What a tab shows as far as the mirror cares: a web address, an empty tab, or nothing it can mirror.
 const address = (tab) => (EMPTY.test(tab.url) ? BLANK : SYNCABLE.test(tab.url) ? tab.url : null);
 const sidOf = new Map(); // tab id -> sid
@@ -101,6 +103,19 @@ function parentOf(tab) {
     return hadOpener.has(tab.id) ? null : (state.shadow[sidOf.get(tab.id)]?.par ?? null);
 }
 
+// Which tabs head a folded branch, per window: a set of tab ids, or nothing for a window whose
+// tree extension did not answer (no fork installed, sidebar closed).
+async function readFolds(tabs) {
+    const folds = new Map();
+    for (const windowId of new Set(tabs.map((t) => t.windowId))) {
+        const ids = await browser.runtime.sendMessage(TREE, { type: 'sidebery-folds', windowId }).catch(() => null);
+        if (Array.isArray(ids)) {
+            folds.set(windowId, new Set(ids));
+        }
+    }
+    return folds;
+}
+
 async function scan() {
     if (!state.ready) {
         return;
@@ -110,12 +125,14 @@ async function scan() {
     }
     const tabs = await readTabs();
     await identify(tabs);
+    const folds = await readFolds(tabs);
     const local = tabs
         .filter((t) => sidOf.has(t.id))
         .map((t) => ({
             sid: sidOf.get(t.id),
             u: t.status === 'complete' ? address(t) : null,
             user: navigated.has(t.id),
+            fold: folds.get(t.windowId)?.has(t.id),
             t: t.title,
             pin: t.pinned,
             par: parentOf(t),
@@ -205,6 +222,13 @@ const view = {
     async pin(id, pinned) {
         await browser.tabs.update(id, { pinned }).catch(() => {});
         await sleep(200);
+    },
+
+    async fold(id, folded) {
+        const done = await browser.runtime
+            .sendMessage(TREE, { type: 'sidebery-fold', tabId: id, folded })
+            .catch(() => null);
+        return typeof done === 'boolean' ? done : undefined;
     },
 
     async moveAfter(id, prevId, pinned) {

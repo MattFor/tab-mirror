@@ -12,10 +12,32 @@ class FakeBrowser {
         this.state = { client: name, clock: 0, model: {}, shadow: {}, frozen: false };
         this.pending = new Map();
         this.now = 0;
+        this.folds = true; // the tree extension answers questions about folded branches
     }
 
     byId(id) {
         return this.list.find((t) => t.id === id);
+    }
+
+    under(id) {
+        return this.list.filter((t) => {
+            for (let p = t.par; p !== null; p = this.byId(p).par) {
+                if (p === id) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    // the user folds or expands a branch; folding one that holds the tab in front selects its head
+    setFold(id, folded) {
+        const tab = this.byId(id);
+        if (folded && this.under(id).some((t) => t.active)) {
+            this.list.forEach((t) => (t.active = false));
+            Object.assign(tab, { active: true, loaded: true });
+        }
+        tab.folded = folded && this.under(id).length > 0;
     }
 
     retree() {
@@ -36,6 +58,10 @@ class FakeBrowser {
                 }
             }
         });
+        // a branch that lost its last child is no longer folded
+        for (const tab of this.list) {
+            tab.folded &&= this.list.some((t) => t.par === tab.id);
+        }
     }
 
     branchEnd(id) {
@@ -162,6 +188,21 @@ class FakeBrowser {
         this.setPin(id, pinned);
     }
 
+    async fold(id, folded) {
+        if (!this.folds) {
+            return undefined;
+        }
+        if (folded && !this.under(id).length) {
+            return false;
+        }
+        assert.ok(
+            !folded || !this.under(id).some((t) => t.active),
+            `${this.name}: folded a branch over the tab in front`
+        );
+        this.byId(id).folded = folded;
+        return true;
+    }
+
     async moveAfter(id, prevId, pinned) {
         const tab = this.byId(id);
         assert.ok(!this.list.some((t) => t.par === id), `${this.name}: moved a tab that has children`);
@@ -184,6 +225,7 @@ class FakeBrowser {
             sid: t.sid,
             u: t.u,
             user: t.user === true,
+            fold: this.folds ? t.folded === true : undefined,
             t: t.t,
             pin: t.pin,
             par: this.sidOf(t.par),
@@ -198,7 +240,8 @@ class FakeBrowser {
     // the mirrored picture: each tab by the address its record holds
     view() {
         const u = (t) => this.state.model[t.sid]?.u ?? t.u;
-        return this.list.map((t) => `${t.pin ? 'P ' : ''}${u(t)}${t.par === null ? '' : ` < ${u(this.byId(t.par))}`}`);
+        const line = (t) => `${t.pin ? 'P ' : ''}${u(t)}${t.par === null ? '' : ` < ${u(this.byId(t.par))}`}`;
+        return this.list.map((t) => line(t) + (t.folded ? ' [folded]' : ''));
     }
 
     // every tab shows the address of its record, unless its page wandered off by itself
@@ -373,6 +416,66 @@ test('closing, navigating, pinning and nesting carry over', async () => {
     ]);
 });
 
+function family(browser) {
+    const parent = browser.open('https://a.example/parent');
+    const child = browser.open('https://a.example/child', parent);
+    browser.open('https://a.example/other');
+    return { parent, child };
+}
+
+test('folding and expanding a branch carries over', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const { parent } = family(a);
+    await sync(a, b);
+    a.setFold(parent, true);
+    await sync(a, b);
+    same(a, b);
+    assert.ok(b.view()[0].endsWith('[folded]'));
+    b.setFold(b.list[0].id, false);
+    await sync(a, b);
+    same(a, b);
+    assert.ok(!a.view()[0].endsWith('[folded]'));
+});
+
+test('a branch is never folded over the tab in front', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const { parent } = family(a);
+    await sync(a, b);
+    b.list[1].active = true;
+    a.setFold(parent, true);
+    assert.equal(await sync(a, b), true);
+    assert.ok(!b.list[0].folded && b.list[1].active);
+    b.list[1].active = false;
+    b.list[2].active = true;
+    assert.equal(await sync(a, b), false);
+    assert.ok(b.list[0].folded);
+});
+
+test('a browser that cannot be asked about folds changes none and loses none', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    b.folds = false;
+    const { parent, child } = family(a);
+    await sync(a, b);
+    a.setFold(parent, true);
+    b.go(b.list[2].id, 'https://b.example/elsewhere');
+    await sync(a, b);
+    assert.ok(a.byId(parent).folded && !b.list[0].folded);
+    // once it can be asked, a branch folded there before wins over the unfolded record, and the reverse
+    a.setFold(parent, false);
+    await sync(a, b);
+    b.list[0].folded = true;
+    b.folds = true;
+    await sync(a, b);
+    assert.ok(a.byId(parent).folded && b.list[0].folded);
+    a.close(child);
+    await sync(a, b);
+    same(a, b);
+    assert.ok(!b.list[0].folded);
+});
+
 test('children of a closed parent stay where they are', async () => {
     const a = new FakeBrowser('a');
     const b = new FakeBrowser('b');
@@ -494,7 +597,7 @@ test('random use of both browsers always converges', async () => {
             const br = rnd(3) ? a : b;
             const pick = () => br.list[rnd(br.list.length)];
             const unpinned = br.list.filter((t) => !t.pin);
-            const op = br.list.length < 3 ? 0 : rnd(9);
+            const op = br.list.length < 3 ? 0 : rnd(10);
             if (op <= 1) {
                 br.open(`https://x.example/${++n}`, op && unpinned.length ? unpinned[rnd(unpinned.length)].id : null);
             } else if (op === 2) {
@@ -523,6 +626,12 @@ test('random use of both browsers always converges', async () => {
             } else if (op === 7) {
                 br.list.forEach((t) => (t.active = false));
                 Object.assign(pick(), { active: true, loaded: true });
+            } else if (op === 9) {
+                const parents = br.list.filter((t) => br.under(t.id).length);
+                if (parents.length) {
+                    const tab = parents[rnd(parents.length)];
+                    br.setFold(tab.id, !tab.folded);
+                }
             }
             if (rnd(3) === 0 && !(await sync(a, b))) {
                 same(a, b);

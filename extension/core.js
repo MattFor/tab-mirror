@@ -40,6 +40,7 @@ function clean(it) {
         u: it.u,
         t: String(it.t ?? '').slice(0, 300),
         pin: it.pin === true,
+        fold: it.fold === true,
         par: typeof it.par === 'string' ? it.par : null,
         pos: it.pos
     };
@@ -160,7 +161,8 @@ export function capture(state, local, opts) {
                 continue;
             }
             it = model[tab.sid] = { sid: tab.sid, u: tab.u, t: tab.t, pin: tab.pin, par: parent.get(tab.sid) };
-            shadow[tab.sid] = { u: it.u, pin: it.pin, par: it.par };
+            it.fold = tab.fold === true;
+            shadow[tab.sid] = { u: it.u, pin: it.pin, par: it.par, fold: tab.fold };
             dirty.add(tab.sid);
             joined.add(tab.sid);
             continue;
@@ -182,6 +184,21 @@ export function capture(state, local, opts) {
         if (!it.t && tab.t && tab.u === it.u) {
             it.t = tab.t;
             dirty.add(tab.sid);
+        }
+        // tab.fold is undefined where the tree extension cannot be asked: then nothing is known
+        if (tab.fold !== undefined && sh.fold === undefined) {
+            // first sight: a branch already folded here wins over a record that is not
+            sh.fold = tab.fold;
+            if (tab.fold && !it.fold) {
+                it.fold = true;
+                dirty.add(tab.sid);
+            }
+        } else if (tab.fold !== undefined && tab.fold !== sh.fold) {
+            sh.fold = tab.fold;
+            if (it.fold !== tab.fold) {
+                it.fold = tab.fold;
+                dirty.add(tab.sid);
+            }
         }
         if (tab.pin !== sh.pin) {
             sh.pin = tab.pin;
@@ -299,6 +316,7 @@ export function tombstone(state, sid, now) {
 //                                        tab goes right after the entry before it in its window
 //   unsafe:   the tree could not be made to match, so nothing may be moved this time
 //   stale:    a loaded tab keeps its old address until someone looks at it
+//   below:    sids of branches that hold the tab in front (folding one would pull that tab away)
 export function plan(state, all, ctx) {
     const { model, shadow } = state;
     const { order: target, parent: wanted } = arrange(model);
@@ -306,13 +324,16 @@ export function plan(state, all, ctx) {
     const actual = tree(mirrored);
     const local = all.map((t) => ({ ...t, par: t.sid ? actual.get(t.sid) : null }));
     const tabs = new Map(local.filter((t) => t.sid).map((t) => [t.sid, t]));
-    const out = { navigate: [], pin: [], remove: [], place: [], unsafe: false, stale: false };
+    const out = { navigate: [], pin: [], remove: [], place: [], unsafe: false, stale: false, below: new Set() };
 
     // The tab in front and the branch above it are never rebuilt. A loaded tab, and the branch
     // above it, is not rebuilt for a new address alone: it keeps running and catches up when looked at.
     const blocked = new Set();
     const running = new Set();
     for (const t of local) {
+        for (let sid = t.active ? tabs.get(t.sid)?.par : null; sid; sid = tabs.get(sid)?.par) {
+            out.below.add(sid);
+        }
         for (let sid = t.active ? t.sid : null; sid && !blocked.has(sid); sid = tabs.get(sid)?.par) {
             blocked.add(sid);
         }
@@ -430,6 +451,7 @@ function settle(state, sid, fields) {
 // Run a plan against `browser`:
 //   tabs() -> the list plan() takes         remove(id, forget)  navigate(id, url)
 //   create(record, win, parentId) -> id     pin(id, pinned)     moveAfter(id, prevId, pinned)
+//   fold(id, folded) -> true done, false refused, undefined when folds cannot be set here
 // Order stays frozen (state.frozen) for as long as a plan comes back unsafe.
 export async function reconcile(state, browser, ctx) {
     const todo = plan(state, await browser.tabs(), ctx);
@@ -461,6 +483,7 @@ export async function reconcile(state, browser, ctx) {
             }
             ids.set(step.sid, id);
             settle(state, step.sid, ['u', 'pin', 'par']);
+            state.shadow[step.sid].fold = false; // a new tab starts unfolded
         } else if (step.agreed) {
             settle(state, step.sid, ['par']);
         }
@@ -471,6 +494,25 @@ export async function reconcile(state, browser, ctx) {
             settle(state, step.sid, ['pos']);
         }
         last.set(`${step.win}/${it.pin}`, ids.get(step.sid));
+    }
+    // Folds last, once every branch has its children. Only where this browser's fold state is
+    // known (shadow.fold), and never over the tab in front.
+    for (const step of todo.unsafe ? [] : todo.place.filter((s) => open(s.sid) && ids.has(s.sid))) {
+        const it = state.model[step.sid];
+        const sh = state.shadow[step.sid];
+        if (sh?.fold === undefined || sh.fold === it.fold) {
+            continue;
+        }
+        if (it.fold && todo.below.has(step.sid)) {
+            todo.stale = true;
+            continue;
+        }
+        const done = await browser.fold(ids.get(step.sid), it.fold);
+        if (done) {
+            sh.fold = it.fold;
+        } else if (done === false) {
+            todo.stale = true;
+        }
     }
     state.frozen = todo.unsafe;
     return todo;

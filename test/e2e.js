@@ -263,6 +263,40 @@ async function main() {
         await mirrored('parent closed, child kept in its place', (v) => v.at(-1) === 'c2' && !has('n1b')(v));
     });
 
+    await step(
+        'a branch folded or expanded on one side is on the other (Sidebery fork with the fold door)',
+        async () => {
+            const tree = '{3c078156-979c-498b-8990-85f7987dd929}';
+            // names of the tabs that head a folded branch, or null when this Sidebery cannot be asked
+            const folded = (inst) =>
+                rig.run(
+                    inst,
+                    `const [win] = await browser.windows.getAll({ windowTypes: ['normal'] });
+                const ids = await browser.runtime.sendMessage('${tree}', { type: 'sidebery-folds', windowId: win.id }).catch(() => null);
+                const tabs = await browser.tabs.query({});
+                return Array.isArray(ids) ? ids.map((id) => tabs.find((t) => t.id === id).url.split('/').pop()).sort() : null`
+                );
+            const fold = (inst, name, on) =>
+                rig.run(
+                    inst,
+                    `return browser.runtime.sendMessage('${tree}', { type: 'sidebery-fold', tabId: ${tab(name)}.id, folded: ${on} })`
+                );
+            if ((await folded('A')) === null) {
+                console.log('      skipped: this Sidebery has no fold door (set SIDEBERY_XPI to the fork)');
+                return;
+            }
+            await open('A', 'f1');
+            await open('A', 'f2', 'f1');
+            await mirrored('f2 under f1', (v) => v.includes('f2 < f1'));
+            assert.equal(await fold('A', 'f1', true), true);
+            await until('folded on B', async () => (await folded('B')).includes('f1'));
+            assert.equal(await fold('B', 'f1', false), true);
+            await until('expanded on A', async () => !(await folded('A')).includes('f1'));
+            await sleep(6000);
+            assert.deepEqual([await folded('A'), await folded('B')], [[], []], 'the fold came back');
+        }
+    );
+
     await step('tabs the tree extension closes as a side effect come back instead of spreading', async () => {
         await open('A', 'q1');
         await open('A', 'q2', 'q1');
