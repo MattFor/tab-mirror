@@ -11,7 +11,7 @@ const SETTLE = 5000; // a page that just loaded may still redirect itself
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const EMPTY = /^(about:(blank|newtab|home)|chrome:\/\/browser\/content\/blanktab\.html)$/;
-// Sidebery; only its fork MattFor/sidebery-fold-api answers questions about folded branches
+// Sidebery; only its fork MattFor/sidebery answers questions about folded branches
 const TREE = '{3c078156-979c-498b-8990-85f7987dd929}';
 // What a tab shows as far as the mirror cares: a web address, an empty tab, or nothing it can mirror.
 const address = (tab) => (EMPTY.test(tab.url) ? BLANK : SYNCABLE.test(tab.url) ? tab.url : null);

@@ -9,7 +9,7 @@ Keeps the open tabs of two Firefox-based browsers the same in real time, through
 - A page that changes its own address in the background, like a web app or a login redirect, is not sent. Only the tab you are looking at can send a new address.
 - A loaded tab is never swapped out when its address changes on the other machine: it keeps running and follows when you look at it.
 - Works with [Sidebery](https://github.com/mbnuqw/sidebery): nesting is read from and written through the opener of each tab, and a branch is rebuilt rather than dragged apart.
-- Folded branches are mirrored too where Sidebery is the fork [sidebery-fold-api](https://github.com/MattFor/sidebery-fold-api); stock Sidebery cannot be asked about folds, and then they stay per machine.
+- Folded branches are mirrored too where Sidebery is the fork [MattFor/sidebery](https://github.com/MattFor/sidebery); stock Sidebery cannot be asked about folds, and then they stay per machine.
 - Quitting the browser, closing a window or a crash closes nothing on the other machine. Only closing a tab does.
 - Changes made while the machines cannot reach each other are merged when they can; for the same tab the later change wins.
 - No third party: each machine runs a small relay, the browser talks to its own over loopback, and the two relays talk over your tailnet with a shared token.
