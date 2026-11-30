@@ -213,6 +213,8 @@ export function capture(state, local, opts) {
             opts.pending.delete(tab.sid);
         } else if (par === null && !confirmedUnnest(tab.sid, opts)) {
             // not yet believed: the tree extension may be halfway through rewriting its openers
+        } else if (par !== null && agreedAbove(shadow, tab.sid, par)) {
+            // the new parent is still this tab's child in what was agreed: wait until its own move is believed
         } else {
             opts.pending.delete(tab.sid);
             sh.par = par;
@@ -224,21 +226,23 @@ export function capture(state, local, opts) {
         }
     }
 
-    if (opts.order) {
-        captureOrder(state, local, dirty, joined);
-    } else {
-        // order is frozen: park new tabs at the end until it is read again
-        let last = Math.max(0, ...Object.values(model).map((it) => (Number.isFinite(it.pos) ? it.pos : 0)));
-        for (const sid of dirty) {
-            if (!Number.isFinite(model[sid].pos)) {
-                model[sid].pos = shadow[sid].pos = ++last;
-            }
-        }
-    }
+    captureOrder(state, local, dirty, joined, !opts.order);
     for (const sid of dirty) {
         model[sid].v = [++state.clock, state.client];
     }
     return [...dirty];
+}
+
+// Whether `sid` is `of` or above it in the agreed tree.
+function agreedAbove(shadow, sid, of) {
+    const seen = new Set();
+    for (let up = of; up && !seen.has(up); up = shadow[up]?.par) {
+        if (up === sid) {
+            return true;
+        }
+        seen.add(up);
+    }
+    return false;
 }
 
 function confirmedUnnest(sid, opts) {
@@ -248,8 +252,9 @@ function confirmedUnnest(sid, opts) {
 }
 
 // Within each group of siblings, tabs that left the order last agreed (or just joined the group)
-// get a position between their new neighbours.
-function captureOrder(state, local, dirty, joined) {
+// get a position between their new neighbours. While order is frozen only tabs that joined a
+// group are placed: the others may still sit where the mirror left them halfway.
+function captureOrder(state, local, dirty, joined, frozen) {
     const { model, shadow } = state;
     const groupOf = (sid) => (shadow[sid].pin ? ' pinned' : (shadow[sid].par ?? ROOTS));
     const groups = new Map();
@@ -272,7 +277,7 @@ function captureOrder(state, local, dirty, joined) {
         const inOrder = longestOrdered(placed, (a, b) =>
             before({ sid: a, pos: shadow[a].pos }, { sid: b, pos: shadow[b].pos })
         );
-        const fixed = new Set(placed.filter((_, n) => inOrder.has(n)));
+        const fixed = new Set(frozen ? placed : placed.filter((_, n) => inOrder.has(n)));
         for (let i = 0; i < seq.length; i++) {
             if (fixed.has(seq[i])) {
                 continue;
@@ -288,7 +293,7 @@ function captureOrder(state, local, dirty, joined) {
             const a = i > 0 ? shadow[seq[i - 1]].pos : absent.length && next === undefined ? Math.max(...absent) : null;
             const b = next === undefined ? null : shadow[next].pos;
             const pos = a === null ? (b === null ? 0 : b - 1) : b === null ? a + 1 : (a + b) / 2;
-            if (a !== null && b !== null && !(a < pos && pos < b)) {
+            if (!frozen && a !== null && b !== null && !(a < pos && pos < b)) {
                 // no room left between the neighbours: renumber the group
                 seq.forEach((sid, j) => set(sid, j));
                 break;

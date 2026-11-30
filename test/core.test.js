@@ -533,6 +533,46 @@ test('a tab that loses its parent is not believed until it stays that way', () =
     assert.equal(a.state.model[sid].par, null);
 });
 
+test('a child that becomes the parent of its parent stays where it was', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    a.open('https://a.example/first');
+    a.open('https://a.example/second');
+    const top = a.open('https://a.example/top');
+    a.open('https://a.example/bottom', top);
+    a.open('https://a.example/last');
+    await sync(a, b);
+    const bottom = a.list[3].id;
+    // the child dragged out above its parent, then the parent onto it, before the first move is
+    // believed; a tab switch in between applies the records, which freezes the order
+    a.dragBranch(bottom, top);
+    a.scan();
+    assert.equal((await reconcile(a.state, a, { present: true, mainWin: 1 })).unsafe, true);
+    a.now += 500;
+    a.nest(top, bottom);
+    a.scan();
+    const { order } = arrange(a.state.model);
+    assert.deepEqual(
+        order.map((it) => it.u),
+        [
+            'https://a.example/first',
+            'https://a.example/second',
+            'https://a.example/top',
+            'https://a.example/bottom',
+            'https://a.example/last'
+        ]
+    );
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(a.view(), [
+        'https://a.example/first',
+        'https://a.example/second',
+        'https://a.example/bottom',
+        'https://a.example/top < https://a.example/bottom',
+        'https://a.example/last'
+    ]);
+});
+
 test('the tab being looked at is never replaced; it follows in place only when someone is there', async () => {
     const a = new FakeBrowser('a');
     const b = new FakeBrowser('b');
