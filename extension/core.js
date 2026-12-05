@@ -1,9 +1,10 @@
 // Sync logic without browser APIs, shared by the background page and the unit tests.
 //
-// state.model:  sid -> record { sid, u, t, pin, par, pos, fold, color, name, v: [counter, client], del?, d? }
-// state.shadow: sid -> { u, pin, par, pos, fold, color, name } as last agreed between this browser and the model.
+// state.model:  sid -> record { sid, u, t, pin, par, pos, fold, color, name, sep, sepFold, v: [counter, client], del?, d? }
+// state.shadow: sid -> { u, pin, par, pos, fold, color, name, sep, sepFold } as last agreed between this browser and the model.
 // A field where the browser differs from the shadow changed here; one where the model differs
-// from the shadow changed elsewhere. The tree (par, fold, color, name) comes from the tree
+// from the shadow changed elsewhere. The tree (par, fold, color, name, and the named separator
+// drawn above a pinned tab: sep, sepFold) comes from the tree
 // extension; in a window where it does not answer those fields are unknown (undefined) and
 // nothing structural changes there.
 
@@ -12,7 +13,10 @@ export const SYNCABLE = /^https?:\/\//;
 export const BLANK = 'about:newtab';
 const COLOR = /^[\w#-]{1,32}$/;
 // what the tree extension keeps for a tab besides its parent; null is "none", undefined "not known"
-const LOOKS = ['fold', 'color', 'name'];
+const LOOKS = ['fold', 'color', 'name', 'sep', 'sepFold'];
+// what the tree extension sets with one call
+const SET = ['color', 'name', 'sep', 'sepFold'];
+const SEP_MAX = 100;
 
 export function newer(a, b) {
     return !b || a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
@@ -41,6 +45,9 @@ function clean(it) {
     // a record from a version without colors or titles leaves them unknown
     const color = it.color === null || (typeof it.color === 'string' && COLOR.test(it.color));
     const name = it.name === null || typeof it.name === 'string';
+    // nor separators
+    const sep = it.sep === null || (typeof it.sep === 'string' && it.sep.length <= SEP_MAX);
+    const sepFold = typeof it.sepFold === 'boolean';
     return {
         sid: it.sid,
         v: it.v,
@@ -51,7 +58,9 @@ function clean(it) {
         par: typeof it.par === 'string' ? it.par : null,
         pos: it.pos,
         ...(color && { color: it.color }),
-        ...(name && { name: it.name === null ? null : it.name.slice(0, 300) })
+        ...(name && { name: it.name === null ? null : it.name.slice(0, 300) }),
+        ...(sep && { sep: it.sep }),
+        ...(sepFold && { sepFold: it.sepFold })
     };
 }
 
@@ -165,7 +174,9 @@ export function capture(state, local, opts) {
             }
             it = model[tab.sid] = { sid: tab.sid, u: tab.u, t: tab.t, pin: tab.pin, par: tab.par ?? null };
             Object.assign(it, { fold: tab.fold === true, color: tab.color ?? null, name: tab.name ?? null });
+            Object.assign(it, { sep: tab.sep ?? null, sepFold: tab.sepFold === true });
             shadow[tab.sid] = { u: it.u, pin: it.pin, par: tab.par, fold: tab.fold, color: tab.color, name: tab.name };
+            Object.assign(shadow[tab.sid], { sep: tab.sep, sepFold: tab.sepFold });
             dirty.add(tab.sid);
             joined.add(tab.sid);
             continue;
@@ -464,7 +475,7 @@ export async function reconcile(state, browser, ctx) {
             }
         }
         const change = {};
-        for (const f of ['color', 'name']) {
+        for (const f of SET) {
             // a new tab may have taken a color from its parent: it gets the record's in any case
             if (it[f] !== undefined && (fresh.has(sid) || (sh[f] !== undefined && sh[f] !== it[f]))) {
                 change[f] = it[f];

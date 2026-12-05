@@ -50,7 +50,8 @@ const SNAP = `const tabs = (await browser.tabs.query({})).sort((a, b) => a.windo
         for (const n of list ?? []) tree[n.id] = n;
     }
     return tabs.map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active,
-        par: tree[t.id]?.parentId ?? -1, fold: tree[t.id]?.folded === true, color: tree[t.id]?.color ?? null, title: tree[t.id]?.title ?? null }))`;
+        par: tree[t.id]?.parentId ?? -1, fold: tree[t.id]?.folded === true, color: tree[t.id]?.color ?? null, title: tree[t.id]?.title ?? null,
+        sep: tree[t.id]?.sep ?? null, sepFold: tree[t.id]?.sepFolded === true }))`;
 // the name of a test page; an "app" page is the same tab whatever address it gave itself
 const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length).replace(/^(app\w*)-\d+$/, '$1') : null);
 
@@ -62,7 +63,8 @@ async function view(inst) {
     const all = await tabs(inst);
     const byId = new Map(all.map((t) => [t.id, t]));
     const looks = (t) =>
-        `${t.fold ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.title ? ` "${t.title}"` : ''}`;
+        `${t.fold ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.title ? ` "${t.title}"` : ''}` +
+        `${t.sep !== null ? ` ={${t.sep}${t.sepFold ? '+' : ''}}` : ''}`;
     return all.map(
         (t) => `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.par) ? ` < ${nameOf(byId.get(t.par))}` : ''}${looks(t)}`
     );
@@ -429,6 +431,45 @@ async function main() {
         rig.focus('B');
         assert.equal(await door('B', { type: 'sidebery-set', name: 's3', color: null, title: null }), true);
         await until('cleared on A', async () => (await view('A')).includes('s3 < s1'));
+    });
+
+    await step('separators go both ways, folded or not', async () => {
+        await delay(
+            'a folded separator',
+            () => door('A', { type: 'sidebery-set', name: 's1', sep: 'Dev', sepFolded: true }),
+            (v) => v.some((t) => t.startsWith('P s1') && t.includes('={Dev+}'))
+        );
+        rig.focus('B');
+        assert.equal(await door('B', { type: 'sidebery-set', name: 's1', sep: null }), true);
+        await until('removed on A', async () => !(await view('A')).some((t) => t.includes('={')));
+    });
+
+    await step('a separator stays single when its tab is swapped or closed', async () => {
+        const seps = (v) => v.filter((t) => t.includes('={'));
+        const one = (name) => (v) => seps(v).length === 1 && seps(v)[0].startsWith(`P ${name}`);
+        await open('A', 'g1');
+        await open('A', 'g2');
+        await update('A', 'g1', { pinned: true });
+        await update('A', 'g2', { pinned: true });
+        await mirrored('g1, g2 pinned', (v) => v.some((t) => t.startsWith('P g2')));
+        await door('A', { type: 'sidebery-set', name: 'g1', sep: 'G' });
+        await mirrored('G on g1', one('g1'));
+        // B's unloaded copy of g1 is swapped for one at the new address
+        await go('A', 'g1', 'g1b');
+        await mirrored('G on g1b only', one('g1b'));
+        await sleep(3000);
+        await mirrored('still only on g1b', one('g1b'));
+        await close('A', 'g1b');
+        await mirrored('G handed to g2 on both', (v) => one('g2')(v) && !has('g1b')(v));
+        // the browser's own unpin: the separator goes to the next pinned tab, once on both
+        await open('A', 'g3');
+        await update('A', 'g3', { pinned: true });
+        await mirrored('g3 pinned after g2', (v) => v.some((t) => t.startsWith('P g3')));
+        await update('A', 'g2', { pinned: false });
+        await mirrored('G handed to g3 on both', one('g3'));
+        await close('A', 'g2');
+        await close('A', 'g3');
+        await mirrored('no separator left', (v) => !seps(v).length && !has('g3')(v));
     });
 
     await step('closing an open section head keeps its branch on both, out of the section', async () => {

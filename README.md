@@ -4,11 +4,11 @@ Keeps the open tabs of two Firefox-based browsers the same in real time, through
 
 ## Features
 
-- A tab opened, closed, navigated, pinned, moved, nested, folded, colored or renamed on one machine changes the same way on the other, usually within a second.
+- A tab opened, closed, navigated, pinned, moved, nested, folded, colored, renamed or given a separator on one machine changes the same way on the other, usually within a second.
 - Mirrored tabs are created unloaded: the mirror itself never fetches a page. (The browser loads pinned tabs at every start, mirrored or not.)
 - A page that changes its own address in the background, like a web app or a login redirect, is not sent. Only the tab you are looking at can send a new address.
 - A loaded tab is never swapped out when its address changes on the other machine: it keeps running and follows when you look at it.
-- Works through the Sidebery fork [MattFor/sidebery](https://github.com/MattFor/sidebery), which lets other extensions read and lay out its tree. Nesting, pinned sections, folded branches, tab colors and custom titles are mirrored, and a tab is moved in place: nothing is closed, reopened or reloaded for it. Stock Sidebery cannot be asked, and then the tree stays per machine.
+- Works through the Sidebery fork [MattFor/sidebery](https://github.com/MattFor/sidebery), which lets other extensions read and lay out its tree. Nesting, pinned sections, folded branches, tab colors, custom titles and pinned-list separators are mirrored, and a tab is moved in place: nothing is closed, reopened or reloaded for it. Stock Sidebery cannot be asked, and then the tree stays per machine.
 - Quitting the browser, closing a window or a crash closes nothing on the other machine. Only closing a tab does.
 - Changes made while the machines cannot reach each other are merged when they can; for the same tab the later change wins.
 - No third party: each machine runs a small relay, the browser talks to its own over loopback, and the two relays talk over your tailnet with a shared token.
@@ -43,7 +43,7 @@ There is nothing to operate. The toolbar button shows `!` while the relay on thi
 
 ### What is mirrored
 
-Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order, parent (a pinned tab can head a branch), folded branches, and Sidebery's custom color and title. Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
+Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order, parent (a pinned tab can head a branch), folded branches, Sidebery's custom color and title, and the named separators in its pinned list (folded or not). Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
 
 ### Limits
 

@@ -110,7 +110,9 @@ class FakeBrowser {
             active: false,
             loaded: sid === null,
             color: null,
-            name: null
+            name: null,
+            sep: null,
+            sepFold: false
         };
         this.list.splice(parentId === null ? this.list.length : this.childAt(parentId), 0, tab);
         this.retree();
@@ -277,6 +279,12 @@ class FakeBrowser {
         if ('name' in change) {
             tab.name = change.name;
         }
+        if ('sep' in change) {
+            tab.sep = change.sep;
+        }
+        if ('sepFold' in change) {
+            tab.sepFold = change.sepFold;
+        }
         return true;
     }
 
@@ -285,7 +293,16 @@ class FakeBrowser {
             t.sid ??= `${this.name}${t.id}`;
         }
         const tree = (t) =>
-            this.door ? { par: this.sidOf(t.par), fold: t.folded === true, color: t.color, name: t.name } : {};
+            this.door
+                ? {
+                      par: this.sidOf(t.par),
+                      fold: t.folded === true,
+                      color: t.color,
+                      name: t.name,
+                      sep: t.sep,
+                      sepFold: t.sepFold
+                  }
+                : {};
         const local = this.list.map((t) => ({
             sid: t.sid,
             u: t.u,
@@ -305,7 +322,8 @@ class FakeBrowser {
         const u = (t) => this.state.model[t.sid]?.u ?? t.u;
         const line = (t) => `${t.pin ? 'P ' : ''}${u(t)}${t.par === null ? '' : ` < ${u(this.byId(t.par))}`}`;
         const looks = (t) =>
-            `${t.folded ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.name ? ` "${t.name}"` : ''}`;
+            `${t.folded ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.name ? ` "${t.name}"` : ''}` +
+            `${t.sep !== null ? ` ={${t.sep}${t.sepFold ? '+' : ''}}` : ''}`;
         return this.list.map((t) => line(t) + looks(t));
     }
 
@@ -637,6 +655,33 @@ test('colors and titles carry over, also to a copy opened later', async () => {
     await sync(a, b);
     same(a, b);
     assert.deepEqual(a.view(), ['https://a.example/1', 'https://a.example/2 #green']);
+});
+
+test('separators carry over, folded or not; a version without them wipes none', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const one = a.open('https://a.example/1');
+    a.open('https://a.example/2');
+    await sync(a, b);
+    Object.assign(a.byId(one), { sep: 'Dev', sepFold: true });
+    await sync(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1 ={Dev+}', 'https://a.example/2']);
+    b.list[0].sepFold = false;
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(a.view()[0], 'https://a.example/1 ={Dev}');
+
+    // a record without the fields leaves what this browser shows
+    const old = structuredClone(a.state.model[a.byId(one).sid]);
+    delete old.sep;
+    delete old.sepFold;
+    old.v = [old.v[0] + 1, 'z'];
+    merge(a.state, [old]);
+    await reconcile(a.state, a, { present: true, mainWin: 1 });
+    assert.equal(a.byId(one).sep, 'Dev');
+    // a name too long for a separator is not taken
+    merge(a.state, [{ ...a.state.model[a.byId(one).sid], sep: 'x'.repeat(101), v: [old.v[0] + 1, 'z'] }]);
+    assert.equal(a.state.model[a.byId(one).sid].sep, undefined);
 });
 
 test('a record from a version without colors does not wipe them', async () => {
