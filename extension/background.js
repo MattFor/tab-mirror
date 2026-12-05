@@ -1,9 +1,9 @@
 // Browser side of the mirror: reads tabs into the model, applies the model to tabs, talks to the relay.
 import { BLANK, SYNCABLE, capture, merge, newer, reconcile, tombstone } from './core.js';
 
-const SCAN_DELAY = 400; // after a tab event
-const SCAN_EVERY = 5000; // opener ids change without an event
-const QUIET = 1000; // the tree extension reacts to our changes; do not read those as the user's
+const SCAN_DELAY = 150; // after a tab event
+const SCAN_EVERY = 5000; // in case a change notice from the tree extension was lost
+const QUIET = 400; // the tree extension reacts to our changes; do not read those as the user's
 const START_QUIET = 2000; // session restore is over when no tab appeared for this long
 const PRESENT_IDLE = 60; // seconds without input before nobody is looking
 const RELAY_SILENCE = 45000;
@@ -11,16 +11,15 @@ const SETTLE = 5000; // a page that just loaded may still redirect itself
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const EMPTY = /^(about:(blank|newtab|home)|chrome:\/\/browser\/content\/blanktab\.html)$/;
-// Sidebery; only its fork MattFor/sidebery answers questions about folded branches
+// Sidebery; only its fork MattFor/sidebery answers questions about its tree
 const TREE = '{3c078156-979c-498b-8990-85f7987dd929}';
+const ask = (msg) => browser.runtime.sendMessage(TREE, msg).catch(() => undefined);
 // What a tab shows as far as the mirror cares: a web address, an empty tab, or nothing it can mirror.
 const address = (tab) => (EMPTY.test(tab.url) ? BLANK : SYNCABLE.test(tab.url) ? tab.url : null);
 const sidOf = new Map(); // tab id -> sid
 const tabOf = new Map(); // sid -> tab id
 const ours = new Set(); // tab ids we are closing ourselves
 const fragile = new Map(); // tab id -> until when its closing counts as a side effect of ours
-const pending = new Map(); // tabs that seem to have lost their parent, see capture()
-const hadOpener = new Set(); // tab ids seen with an opener since the browser started
 const navigated = new Set(); // tab ids whose address changed while someone was looking at them
 const settling = new Map(); // tab id -> until when a new address is the page finding its feet
 let cfg;
@@ -51,7 +50,6 @@ function bind(id, sid) {
 function unbind(id) {
     const sid = sidOf.get(id);
     sidOf.delete(id);
-    hadOpener.delete(id);
     navigated.delete(id);
     settling.delete(id);
     if (tabOf.get(sid) === id) {
@@ -92,28 +90,35 @@ async function identify(tabs) {
     }
 }
 
-// Firefox does not restore opener ids, the tree extension sets them again once its sidebar runs
-// (a root gets itself as opener). So a tab that never had one since the browser started says
-// nothing: keep what was agreed.
-function parentOf(tab) {
-    if (tab.openerTabId !== undefined) {
-        hadOpener.add(tab.id);
-        return tab.openerTabId === tab.id ? null : (sidOf.get(tab.openerTabId) ?? null);
-    }
-    return hadOpener.has(tab.id) ? null : (state.shadow[sidOf.get(tab.id)]?.par ?? null);
-}
-
-// Which tabs head a folded branch, per window: a set of tab ids, or nothing for a window whose
-// tree extension did not answer (no fork installed, sidebar closed).
-async function readFolds(tabs) {
-    const folds = new Map();
+// The tree extension's view of each tab: tab id -> { parentId, folded, color, title }, for the
+// windows whose tree extension answered (the fork installed and its sidebar open). Asking also
+// signs up for its change notices.
+async function readTree(tabs) {
+    const tree = new Map();
     for (const windowId of new Set(tabs.map((t) => t.windowId))) {
-        const ids = await browser.runtime.sendMessage(TREE, { type: 'sidebery-folds', windowId }).catch(() => null);
-        if (Array.isArray(ids)) {
-            folds.set(windowId, new Set(ids));
+        const list = await ask({ type: 'sidebery-tree', windowId });
+        for (const it of Array.isArray(list) ? list : []) {
+            tree.set(it.id, it);
         }
     }
-    return folds;
+    return tree;
+}
+
+// Every tab with what the tree extension knows of it; undefined where it does not answer.
+async function read() {
+    const tabs = await readTabs();
+    await identify(tabs);
+    const tree = await readTree(tabs);
+    return tabs.map((t) => {
+        const node = tree.get(t.id);
+        return {
+            tab: t,
+            par: node && (sidOf.get(node.parentId) ?? null),
+            fold: node?.folded,
+            color: node && (node.color ?? null),
+            name: node && (node.title ?? null)
+        };
+    });
 }
 
 async function scan() {
@@ -123,36 +128,34 @@ async function scan() {
     while (Date.now() < quietUntil) {
         await sleep(quietUntil - Date.now());
     }
-    const tabs = await readTabs();
-    await identify(tabs);
-    const folds = await readFolds(tabs);
-    const local = tabs
-        .filter((t) => sidOf.has(t.id))
-        .map((t) => ({
+    const rows = await read();
+    const local = rows
+        .filter(({ tab }) => sidOf.has(tab.id))
+        .map(({ tab: t, ...tree }) => ({
+            ...tree,
             sid: sidOf.get(t.id),
             u: t.status === 'complete' ? address(t) : null,
             user: navigated.has(t.id),
-            fold: folds.get(t.windowId)?.has(t.id),
             t: t.title,
             pin: t.pinned,
-            par: parentOf(t),
             win: t.windowId
         }));
-    const changed = capture(state, local, { now: Date.now(), order: !state.frozen, pending });
-    for (const t of tabs.filter((tab) => tab.status === 'complete')) {
-        navigated.delete(t.id);
+    const changed = capture(state, local, { order: !state.frozen });
+    for (const { tab } of rows.filter((row) => row.tab.status === 'complete')) {
+        navigated.delete(tab.id);
     }
     if (changed.length) {
         save();
         await push(changed);
+        // this window may not be in the order every browser keeps yet, as with a new section
+        retries = 2;
+        applySoon();
     }
 }
 
 const view = {
     async tabs() {
-        const tabs = await readTabs();
-        await identify(tabs);
-        return tabs.map((t) => ({
+        return (await read()).map(({ tab: t, par }) => ({
             id: t.id,
             sid: sidOf.get(t.id) ?? null,
             win: t.windowId,
@@ -160,7 +163,7 @@ const view = {
             // an empty tab has nothing to lose, so it may be swapped like an unloaded one
             loaded: !t.discarded && address(t) !== BLANK,
             pin: t.pinned,
-            par: parentOf(t)
+            par
         }));
     },
 
@@ -175,11 +178,16 @@ const view = {
         ours.add(id);
         unbind(id);
         await browser.tabs.remove(id).catch(() => {});
-        await sleep(150);
         const gone = tabs.find((t) => t.id === id);
-        const [last] = forget && gone ? await browser.sessions.getRecentlyClosed({ maxResults: 1 }) : [];
-        if (last?.tab && last.tab.url === gone.url && last.tab.windowId === gone.windowId) {
-            await browser.sessions.forgetClosedTab(last.tab.windowId, last.tab.sessionId).catch(() => {});
+        // the browser files a closed tab a moment later, after any it closed just before
+        for (let n = 0; forget && gone && n < 10; n++) {
+            await sleep(100);
+            const recent = await browser.sessions.getRecentlyClosed({ maxResults: 5 });
+            const it = recent.find((c) => c.tab?.url === gone.url && c.tab.windowId === gone.windowId)?.tab;
+            if (it) {
+                await browser.sessions.forgetClosedTab(it.windowId, it.sessionId).catch(() => {});
+                break;
+            }
         }
     },
 
@@ -188,33 +196,21 @@ const view = {
         await browser.tabs.update(id, { url: url === BLANK ? 'about:blank' : url }).catch(() => {});
     },
 
-    // An unloaded tab: nothing is fetched until someone opens it.
-    async create(it, win, parentId) {
+    // An unloaded tab: nothing is fetched until someone opens it. The layout puts it in place.
+    async create(it, win) {
         // an empty tab is the browser's own new tab page; anything else starts unloaded
         const page = it.u === BLANK ? {} : { url: it.u, title: it.t || it.u, discarded: true };
-        const props = { ...page, active: false, windowId: win };
-        const parent = parentId === null ? null : await browser.tabs.get(parentId).catch(() => null);
-        if (parent?.windowId === win) {
-            props.openerTabId = parentId;
-        }
         let tab;
         try {
-            tab = await browser.tabs.create(props);
+            tab = await browser.tabs.create({ ...page, active: false, windowId: win });
         } catch (e) {
             console.error('tab-mirror: cannot open', it.sid, e);
             return null;
         }
         await browser.sessions.setTabValue(tab.id, 'sid', it.sid);
         bind(tab.id, it.sid);
-        // the tree extension places a new tab itself; moving it before that is ignored
-        let index;
-        for (let n = 0; n < 8 && index !== tab.index; n++) {
-            index = tab.index;
-            await sleep(400);
-            tab = await browser.tabs.get(tab.id);
-        }
         if (it.pin) {
-            await this.pin(tab.id, true);
+            await this.pin(tab.id, true); // a pinned tab cannot be created unloaded
         }
         return tab.id;
     },
@@ -225,27 +221,18 @@ const view = {
     },
 
     async fold(id, folded) {
-        const done = await browser.runtime
-            .sendMessage(TREE, { type: 'sidebery-fold', tabId: id, folded })
-            .catch(() => null);
+        const done = await ask({ type: 'sidebery-fold', tabId: id, folded });
         return typeof done === 'boolean' ? done : undefined;
     },
 
-    async moveAfter(id, prevId, pinned) {
-        const tab = await browser.tabs.get(id).catch(() => null);
-        if (!tab) {
-            return; // closed by the user meanwhile
-        }
-        const tabs = await browser.tabs.query({ windowId: tab.windowId });
-        const prev = tabs.find((t) => t.id === prevId);
-        let index = prev ? prev.index + 1 : pinned ? 0 : tabs.filter((t) => t.pinned).length;
-        if (tab.index < index) {
-            index--;
-        }
-        if (tab.index !== index) {
-            await browser.tabs.move(id, { index });
-            await sleep(150);
-        }
+    async layout(windowId, seq) {
+        const tabs = seq.map((s) => ({ id: s.id, parentId: s.par ?? -1 }));
+        const done = await ask({ type: 'sidebery-arrange', windowId, tabs });
+        return typeof done === 'boolean' ? done : undefined;
+    },
+
+    async set(id, { color, name }) {
+        return (await ask({ type: 'sidebery-set', tabId: id, color, title: name })) === true;
     }
 };
 
@@ -270,7 +257,7 @@ async function apply() {
     if (todo.unsafe && retries-- > 0) {
         setTimeout(applySoon, 3000);
     }
-    if (todo.navigate.length || todo.remove.length || todo.pin.length || todo.place.some((s) => s.create || s.move)) {
+    if (todo.navigate.length || todo.remove.length || todo.pin.length || todo.create.length) {
         quietUntil = Date.now() + QUIET;
     }
     save();
@@ -389,6 +376,12 @@ function listen() {
         tombstone(state, sid, Date.now());
         save();
         serial(() => push([sid]));
+    });
+    // the tree extension tells when a parent, fold, color or title changed there
+    browser.runtime.onMessageExternal.addListener((msg, sender) => {
+        if (sender.id === TREE && msg?.type === 'sidebery-changed') {
+            scanSoon();
+        }
     });
     const maybeApply = () => held && applySoon();
     browser.tabs.onActivated.addListener(maybeApply);

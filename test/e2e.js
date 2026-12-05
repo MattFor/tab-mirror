@@ -35,13 +35,22 @@ function relayUp(name) {
     relays[name] = spawn('python3', [path.join(root, 'relay/relay.py')], { env, stdio: ['ignore', log, log] });
 }
 
+// the relay writes its state file a second after a change
 function relayItems(name) {
     const file = path.join(rig.work, `relay-${name}`, 'tab-mirror/state.json');
     return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
 }
 
-const SNAP = `return (await browser.tabs.query({})).sort((a, b) => a.windowId - b.windowId || a.index - b.index)
-    .map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active, op: t.openerTabId ?? null }))`;
+const TREE = '{3c078156-979c-498b-8990-85f7987dd929}';
+// every tab with what the Sidebery fork's door says of it
+const SNAP = `const tabs = (await browser.tabs.query({})).sort((a, b) => a.windowId - b.windowId || a.index - b.index);
+    const tree = {};
+    for (const windowId of new Set(tabs.map((t) => t.windowId))) {
+        const list = await browser.runtime.sendMessage('${TREE}', { type: 'sidebery-tree', windowId }).catch(() => null);
+        for (const n of list ?? []) tree[n.id] = n;
+    }
+    return tabs.map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active,
+        par: tree[t.id]?.parentId ?? -1, fold: tree[t.id]?.folded === true, color: tree[t.id]?.color ?? null, title: tree[t.id]?.title ?? null }))`;
 // the name of a test page; an "app" page is the same tab whatever address it gave itself
 const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length).replace(/^(app\w*)-\d+$/, '$1') : null);
 
@@ -52,14 +61,14 @@ async function tabs(inst) {
 async function view(inst) {
     const all = await tabs(inst);
     const byId = new Map(all.map((t) => [t.id, t]));
-    // Sidebery marks a root by pointing its opener at itself
+    const looks = (t) =>
+        `${t.fold ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.title ? ` "${t.title}"` : ''}`;
     return all.map(
-        (t) =>
-            `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.op) && t.op !== t.id ? ` < ${nameOf(byId.get(t.op))}` : ''}`
+        (t) => `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.par) ? ` < ${nameOf(byId.get(t.par))}` : ''}${looks(t)}`
     );
 }
 
-async function until(what, check, ms = 45000) {
+async function until(what, check, ms = 45000, every = 500) {
     const end = Date.now() + ms;
     let last;
     while (Date.now() < end) {
@@ -71,10 +80,56 @@ async function until(what, check, ms = 45000) {
         } catch (e) {
             last = String(e);
         }
-        await sleep(500);
+        await sleep(every);
     }
     throw new Error(`timed out: ${what}${typeof last === 'string' ? `\n${last}` : ''}`);
 }
+
+// How long a change made on A takes to show on B.
+async function delay(what, change, check) {
+    const t0 = Date.now();
+    await change();
+    await until(what, async () => check(await view('B')) || JSON.stringify(await view('B')), 20000, 100);
+    const ms = Date.now() - t0;
+    console.log(`      ${what}: ${ms} ms`);
+    return ms;
+}
+
+// Lay out a window through the door as Sidebery's own moves would: `edit` gets the window's tabs
+// in order as { id, parentId, name } and returns the list wanted.
+const relayout = (inst, edit) =>
+    rig.run(
+        inst,
+        `const [win] = await browser.windows.getAll({ windowTypes: ['normal'] });
+        const tabs = await browser.tabs.query({ windowId: win.id });
+        const tree = await browser.runtime.sendMessage('${TREE}', { type: 'sidebery-tree', windowId: win.id });
+        const name = (id) => tabs.find((t) => t.id === id)?.url.split('/').pop();
+        const list = tree.map((n) => ({ id: n.id, parentId: n.parentId, name: name(n.id) }));
+        const byName = (n) => list.find((t) => t.name === n);
+        return browser.runtime.sendMessage('${TREE}', { type: 'sidebery-arrange', windowId: win.id, tabs: (${edit})(list, byName) })`
+    );
+const door = (inst, msg) =>
+    rig.run(
+        inst,
+        `return browser.runtime.sendMessage('${TREE}', { ...${JSON.stringify(msg)}, tabId: ${tab(msg.name)}.id })`
+    );
+
+// A tab just pinned is the last pinned tab on both, and stays there.
+const pinnedLast = (name) => async () => {
+    await mirrored(`${name} pinned last on both`, (v) =>
+        v
+            .filter((t) => t.startsWith('P '))
+            .at(-1)
+            ?.startsWith(`P ${name}`)
+    );
+    await sleep(2000);
+    await mirrored(`${name} still pinned last`, (v) =>
+        v
+            .filter((t) => t.startsWith('P '))
+            .at(-1)
+            ?.startsWith(`P ${name}`)
+    );
+};
 
 // Both browsers show the same mirrored tabs, twice in a row, and `check` holds for that view.
 async function mirrored(what, check = () => true) {
@@ -114,7 +169,12 @@ async function go(inst, name, to) {
 }
 const has = (name) => (v) => v.some((line) => line.replace(/^P /, '').split(' < ')[0] === name);
 
+let steps = 0;
+// E2E_ONLY=REGEX runs the two setup steps and the steps whose name matches
 async function step(name, fn) {
+    if (++steps > 2 && process.env.E2E_ONLY && !new RegExp(process.env.E2E_ONLY).test(name)) {
+        return;
+    }
     const t0 = Date.now();
     try {
         await fn();
@@ -123,6 +183,18 @@ async function step(name, fn) {
         console.log(`FAIL  ${name}\n${e.stack ?? e}`);
         for (const inst of ['A', 'B']) {
             console.log(`${inst}: ${JSON.stringify(await view(inst).catch(String))}`);
+            // the browser's order next to Sidebery's: they part when Sidebery misses an event
+            console.log(
+                `${inst} browser and Sidebery:`,
+                JSON.stringify(
+                    await rig
+                        .run(
+                            inst,
+                            `const [w] = await browser.windows.getAll({ windowTypes: ['normal'] }); const n = await browser.tabs.query({ windowId: w.id }); const tree = await browser.runtime.sendMessage('${TREE}', { type: 'sidebery-tree', windowId: w.id }); return { n: n.map((t) => [t.id, t.index, t.pinned, t.url.split('/').pop()]), s: tree.map((x) => x.id) }`
+                        )
+                        .catch(String)
+                )
+            );
             try {
                 rig.shot(inst, path.join(process.env.E2E_OUT ?? rig.work, `fail-${inst}.png`));
             } catch {
@@ -212,12 +284,15 @@ async function main() {
             'B',
             `return (await browser.sessions.getRecentlyClosed()).map((c) => c.tab?.url ?? '')`
         );
-        assert.ok(!closed.some((url) => /\/p\/n[12]$/.test(url)), 'a rebuilt tab was left in the list of closed tabs');
+        assert.ok(
+            !closed.some((url) => /\/p\/n[12]$/.test(url)),
+            `a swapped tab was left in the list of closed tabs: ${closed}`
+        );
     });
 
     await step('pin, unpin, reorder, close', async () => {
         await update('A', 'm1', { pinned: true });
-        await mirrored('m1 pinned', (v) => v.includes('P m1'));
+        await pinnedLast('m1')();
         await update('B', 'm1', { pinned: false });
         await mirrored('m1 unpinned', (v) => v.includes('m1'));
         const first = (await rig.run('A', SNAP)).filter((t) => t.pin).length;
@@ -263,50 +338,113 @@ async function main() {
         await mirrored('parent closed, child kept in its place', (v) => v.at(-1) === 'c2' && !has('n1b')(v));
     });
 
-    await step(
-        'a branch folded or expanded on one side is on the other (Sidebery fork with the fold door)',
-        async () => {
-            const tree = '{3c078156-979c-498b-8990-85f7987dd929}';
-            // names of the tabs that head a folded branch, or null when this Sidebery cannot be asked
-            const folded = (inst) =>
-                rig.run(
-                    inst,
-                    `const [win] = await browser.windows.getAll({ windowTypes: ['normal'] });
-                const ids = await browser.runtime.sendMessage('${tree}', { type: 'sidebery-folds', windowId: win.id }).catch(() => null);
-                const tabs = await browser.tabs.query({});
-                return Array.isArray(ids) ? ids.map((id) => tabs.find((t) => t.id === id).url.split('/').pop()).sort() : null`
-                );
-            const fold = (inst, name, on) =>
-                rig.run(
-                    inst,
-                    `return browser.runtime.sendMessage('${tree}', { type: 'sidebery-fold', tabId: ${tab(name)}.id, folded: ${on} })`
-                );
-            if ((await folded('A')) === null) {
-                console.log('      skipped: this Sidebery has no fold door (set SIDEBERY_XPI to the fork)');
-                return;
-            }
-            await open('A', 'f1');
-            await open('A', 'f2', 'f1');
-            await mirrored('f2 under f1', (v) => v.includes('f2 < f1'));
-            assert.equal(await fold('A', 'f1', true), true);
-            await until('folded on B', async () => (await folded('B')).includes('f1'));
-            assert.equal(await fold('B', 'f1', false), true);
-            await until('expanded on A', async () => !(await folded('A')).includes('f1'));
-            await sleep(6000);
-            assert.deepEqual([await folded('A'), await folded('B')], [[], []], 'the fold came back');
-        }
-    );
+    await step('a branch folded or expanded on one side is on the other, at once', async () => {
+        await open('A', 'f1');
+        await open('A', 'f2', 'f1');
+        await mirrored('f2 under f1', (v) => v.includes('f2 < f1'));
+        const fold = (inst, on) => door(inst, { type: 'sidebery-fold', name: 'f1', folded: on });
+        await delay(
+            'fold',
+            () => fold('A', true),
+            (v) => v.includes('f1 [folded]')
+        );
+        rig.focus('B');
+        assert.equal(await fold('B', false), true);
+        await until('expanded on A', async () => (await view('A')).includes('f1'));
+        await sleep(6000);
+        assert.ok(
+            [...(await view('A')), ...(await view('B'))].every((l) => !l.includes('[folded]')),
+            'the fold came back'
+        );
+    });
 
-    await step('tabs the tree extension closes as a side effect come back instead of spreading', async () => {
+    await step('a loaded tab is nested and taken out of its branch in place, at once', async () => {
+        await open('A', 'l1');
+        await open('A', 'l2');
+        await mirrored('l1 and l2 on both', (v) => has('l2')(v));
+        rig.focus('B');
+        await update('B', 'l2', { active: true });
+        let copy;
+        await until('B loaded l2', async () => {
+            copy = (await tabs('B')).find((t) => nameOf(t) === 'l2');
+            return (copy && !copy.unloaded && hits('l2') === 2) || JSON.stringify([copy ?? null, hits('l2')]);
+        });
+        const nest = (list, byName) => list.map((t) => (t.name === 'l2' ? { ...t, parentId: byName('l1').id } : t));
+        await delay(
+            'nest',
+            () => relayout('A', nest),
+            (v) => v.includes('l2 < l1')
+        );
+        const out = (list) => [
+            ...list.filter((t) => t.name !== 'l2'),
+            { ...list.find((t) => t.name === 'l2'), parentId: -1 }
+        ];
+        await delay(
+            'un-nest',
+            () => relayout('A', out),
+            (v) => v.at(-1) === 'l2'
+        );
+        const now = (await tabs('B')).find((t) => nameOf(t) === 'l2');
+        assert.ok(now.id === copy.id && !now.unloaded && hits('l2') === 2, 'the loaded copy was closed or reloaded');
+    });
+
+    await step('sections: a pinned tab heads a branch that folds, and a tab dragged out of it', async () => {
+        for (const name of ['s1', 's2', 's3']) {
+            await open('A', name);
+        }
+        await mirrored('s1 to s3 on both', has('s3'));
+        await update('A', 's1', { pinned: true });
+        await pinnedLast('s1')();
+        const section = (list, byName) =>
+            list.map((t) => (t.name === 's2' || t.name === 's3' ? { ...t, parentId: byName('s1').id } : t));
+        await delay(
+            'section',
+            () => relayout('A', section),
+            (v) => v.includes('s2 < s1') && v.includes('s3 < s1')
+        );
+        await mirrored('the section on both', (v) => v.includes('P s1') && v.includes('s3 < s1'));
+        await delay(
+            'fold the section',
+            () => door('A', { type: 'sidebery-fold', name: 's1', folded: true }),
+            (v) => v.includes('P s1 [folded]')
+        );
+        const out = (list) => [
+            ...list.filter((t) => t.name !== 's2'),
+            { ...list.find((t) => t.name === 's2'), parentId: -1 }
+        ];
+        await delay(
+            'drag out of the folded section',
+            () => relayout('A', out),
+            (v) => v.at(-1) === 's2'
+        );
+        await mirrored('s3 still in the folded section', (v) => v.includes('s3 < s1') && v.includes('P s1 [folded]'));
+    });
+
+    await step('colors and titles go both ways, at once', async () => {
+        await delay(
+            'color and title',
+            () => door('A', { type: 'sidebery-set', name: 's3', color: 'red', title: 'Mine' }),
+            (v) => v.includes('s3 < s1 #red "Mine"')
+        );
+        rig.focus('B');
+        assert.equal(await door('B', { type: 'sidebery-set', name: 's3', color: null, title: null }), true);
+        await until('cleared on A', async () => (await view('A')).includes('s3 < s1'));
+    });
+
+    await step('closing a parent never takes its children along on the other machine', async () => {
         await open('A', 'q1');
         await open('A', 'q2', 'q1');
         await mirrored('q2 under q1', (v) => v.includes('q2 < q1'));
-        // on B, stand in for Sidebery closing the children of a folded parent
+        // on B, stand in for Sidebery closing what is still a child of a closed folded parent
         await rig.run(
             'B',
             `const parent = ${tab('q1')}.id, child = ${tab('q2')}.id;
-            browser.tabs.onRemoved.addListener(function gone(id) {
-                if (id === parent) { browser.tabs.onRemoved.removeListener(gone); browser.tabs.remove(child); }
+            browser.tabs.onRemoved.addListener(async function gone(id) {
+                if (id !== parent) return;
+                browser.tabs.onRemoved.removeListener(gone);
+                const [win] = await browser.windows.getAll({ windowTypes: ['normal'] });
+                const tree = await browser.runtime.sendMessage('${TREE}', { type: 'sidebery-tree', windowId: win.id });
+                if (tree.find((n) => n.id === child)?.parentId === parent) browser.tabs.remove(child);
             });`
         );
         await close('A', 'q1');
@@ -358,10 +496,11 @@ async function main() {
     await step('a pinned page that changes its own address on loading does not disturb the other machine', async () => {
         const id = await open('A', 'app');
         await update('A', 'app', { pinned: true });
-        await mirrored('app pinned on both', (v) => v.includes('P app'));
+        await pinnedLast('app')();
         const address = (await tabs('A')).find((t) => t.id === id).url;
         const record = () => relayItems('A').find((it) => it.u === address);
-        assert.ok(/app-\d+$/.test(address) && record());
+        assert.ok(/app-\d+$/.test(address));
+        await until('the record holds the address the page gave itself', async () => !!record());
         await rig.quit('B');
         rig.launch('B');
         await until(
@@ -423,6 +562,17 @@ async function main() {
             rig.launch(inst);
             await mirrored(`${inst} back`, (v) => JSON.stringify(v) === JSON.stringify(before));
             assert.equal(new Set(before).size, before.length, 'duplicate tabs');
+            if (inst === 'A') {
+                // a sidebar that just started knows no one to tell of a change until Tab Mirror asks for the tree
+                const fold = (on) => door('A', { type: 'sidebery-fold', name: 'f1', folded: on });
+                await delay(
+                    'fold right after a restart',
+                    () => fold(true),
+                    (v) => v.includes('f1 [folded]')
+                );
+                await fold(false);
+                await mirrored('expanded again', (v) => v.includes('f1'));
+            }
         });
     }
 

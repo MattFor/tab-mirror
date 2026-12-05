@@ -56,7 +56,7 @@ setsid sh -c "$start" </dev/null >/dev/null 2>&1 &
 echo "Relay started on port $port (autostart: ~/.config/autostart/tab-mirror-relay.desktop)"
 
 stage=$(mktemp -d)
-cp -r extension/. "$stage"
+cp -R extension/. "$stage"
 rm -f "$stage/config.example.json"
 printf '{"relay": "http://127.0.0.1:%s", "token": "%s", "firstRun": %s}\n' "$port" "$token" "$first" >"$stage/config.json"
 rm -f dist/tab-mirror.xpi

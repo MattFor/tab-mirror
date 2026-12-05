@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BLANK, arrange, capture, merge, reconcile, tombstone, tree } from '../extension/core.js';
+import { BLANK, arrange, capture, merge, reconcile, tombstone } from '../extension/core.js';
 
-// A browser with Sidebery's tree rules (ported from its updateTabsTree), enough to catch a plan
-// that would make Sidebery re-parent tabs behind our back.
+// A browser with the Sidebery fork's tree rules (ported from its updateTabsTree, pinned parents
+// included) and its door, enough to catch a plan that would make Sidebery re-parent tabs behind
+// our back.
 class FakeBrowser {
     constructor(name) {
         this.name = name;
         this.list = [];
         this.seq = 0;
         this.state = { client: name, clock: 0, model: {}, shadow: {}, frozen: false };
-        this.pending = new Map();
         this.now = 0;
-        this.folds = true; // the tree extension answers questions about folded branches
+        this.door = true; // the tree extension answers
+        this.closed = 0; // tabs the mirror closed
     }
 
     byId(id) {
@@ -43,18 +44,32 @@ class FakeBrowser {
     retree() {
         const lvl = new Map();
         this.list.forEach((tab, i) => {
-            const parent = tab.pin ? undefined : this.list.slice(0, i).find((t) => t.id === tab.par && !t.pin);
+            const parent = tab.pin ? undefined : this.list.slice(0, i).find((t) => t.id === tab.par);
             if (!parent) {
                 tab.par = null;
                 lvl.set(tab.id, 0);
                 return;
             }
+            if (parent.pin) {
+                lvl.set(tab.id, 0); // a child of a pinned tab stays at the top level, anywhere after it
+                return;
+            }
             lvl.set(tab.id, lvl.get(parent.id) + 1);
             const prev = this.list[i - 1];
             if (prev.id !== tab.par && lvl.get(prev.id) < lvl.get(tab.id)) {
+                const gap = [];
                 for (let j = i - 1; this.list[j].id !== parent.id; j--) {
-                    this.list[j].par = parent.id;
-                    lvl.set(this.list[j].id, lvl.get(tab.id));
+                    gap.push(this.list[j]);
+                }
+                // tabs between a parent and its child are adopted, never children of a pinned tab
+                if (gap.some((t) => t.pin || this.byId(t.par)?.pin)) {
+                    tab.par = null;
+                    lvl.set(tab.id, 0);
+                    return;
+                }
+                for (const t of gap) {
+                    t.par = parent.id;
+                    lvl.set(t.id, lvl.get(tab.id));
                 }
             }
         });
@@ -65,19 +80,21 @@ class FakeBrowser {
     }
 
     branchEnd(id) {
-        const inBranch = (t) => {
-            for (let p = t.par; p !== null; p = this.byId(p).par) {
-                if (p === id) {
-                    return true;
-                }
-            }
-            return false;
-        };
         let end = this.list.findIndex((t) => t.id === id);
-        while (end + 1 < this.list.length && inBranch(this.list[end + 1])) {
+        const branch = new Set(this.under(id));
+        while (end + 1 < this.list.length && branch.has(this.list[end + 1])) {
             end++;
         }
         return end;
+    }
+
+    // where a new last child of `parentId` goes
+    childAt(parentId) {
+        if (!this.byId(parentId).pin) {
+            return this.branchEnd(parentId) + 1;
+        }
+        const kids = this.under(parentId).map((t) => this.list.indexOf(t));
+        return kids.length ? Math.max(...kids) + 1 : this.list.filter((t) => t.pin).length;
     }
 
     // what the user does
@@ -91,10 +108,11 @@ class FakeBrowser {
             pin: false,
             par: parentId,
             active: false,
-            loaded: sid === null
+            loaded: sid === null,
+            color: null,
+            name: null
         };
-        const at = parentId === null ? this.list.length : this.branchEnd(parentId) + 1;
-        this.list.splice(at, 0, tab);
+        this.list.splice(parentId === null ? this.list.length : this.childAt(parentId), 0, tab);
         this.retree();
         return tab.id;
     }
@@ -113,18 +131,22 @@ class FakeBrowser {
         }
     }
 
+    // pinning keeps the tab's children (the fork lets a pinned tab head a branch)
     setPin(id, pinned) {
         const tab = this.byId(id);
-        for (const t of this.list) {
-            if (t.par === id) {
-                t.par = tab.par;
-            }
-        }
         this.list.splice(this.list.indexOf(tab), 1);
         tab.pin = pinned;
         tab.par = null;
         this.list.splice(this.list.filter((t) => t.pin).length, 0, tab);
         this.retree();
+    }
+
+    // "Pin as section": the header is pinned, the others are nested under it
+    section(headerId, ids) {
+        if (!this.byId(headerId).pin) {
+            this.setPin(headerId, true);
+        }
+        ids.forEach((id) => this.nest(id, headerId));
     }
 
     // the user drags a whole branch: before root tab `beforeId`, or to the end
@@ -141,8 +163,12 @@ class FakeBrowser {
         const start = this.list.findIndex((t) => t.id === id);
         const block = this.list.splice(start, this.branchEnd(id) - start + 1);
         block[0].par = parentId;
-        this.list.splice(this.branchEnd(parentId) + 1, 0, ...block);
+        this.list.splice(this.childAt(parentId), 0, ...block);
         this.retree();
+    }
+
+    paint(id, color, name = this.byId(id).name) {
+        Object.assign(this.byId(id), { color, name });
     }
 
     // the user, looking at the tab, goes somewhere else
@@ -168,11 +194,12 @@ class FakeBrowser {
             active: t.active,
             loaded: t.loaded && t.u !== BLANK,
             pin: t.pin,
-            par: this.sidOf(t.par)
+            par: this.door ? this.sidOf(t.par) : undefined
         }));
     }
 
     async remove(id) {
+        this.closed++;
         this.close(id, false);
     }
 
@@ -180,8 +207,12 @@ class FakeBrowser {
         Object.assign(this.byId(id), { u: url, loaded: true, wandered: false });
     }
 
-    async create(it, win, parentId) {
-        return this.open(it.u, parentId, it.sid);
+    async create(it) {
+        const id = this.open(it.u, null, it.sid);
+        if (it.pin) {
+            this.setPin(id, true);
+        }
+        return id;
     }
 
     async pin(id, pinned) {
@@ -189,7 +220,7 @@ class FakeBrowser {
     }
 
     async fold(id, folded) {
-        if (!this.folds) {
+        if (!this.door) {
             return undefined;
         }
         if (folded && !this.under(id).length) {
@@ -203,36 +234,68 @@ class FakeBrowser {
         return true;
     }
 
-    async moveAfter(id, prevId, pinned) {
-        const tab = this.byId(id);
-        assert.ok(!this.list.some((t) => t.par === id), `${this.name}: moved a tab that has children`);
-        this.list.splice(this.list.indexOf(tab), 1);
-        const at =
-            prevId === null
-                ? pinned
-                    ? 0
-                    : this.list.filter((t) => t.pin).length
-                : this.list.indexOf(this.byId(prevId)) + 1;
-        this.list.splice(at, 0, tab);
+    // the fork's sidebery-arrange: listed tabs in this order and under these parents, the others
+    // ride along after the listed tab they follow
+    async layout(win, seq) {
+        if (!this.door) {
+            return undefined;
+        }
+        const wanted = new Map(seq.map((s) => [s.id, s.par]));
+        const riders = new Map();
+        let lead = null;
+        for (const t of this.list) {
+            if (wanted.has(t.id)) {
+                lead = t.id;
+            } else {
+                riders.set(lead, [...(riders.get(lead) ?? []), t]);
+            }
+        }
+        const laid = [...(riders.get(null) ?? [])];
+        for (const id of wanted.keys()) {
+            laid.push(this.byId(id), ...(riders.get(id) ?? []));
+        }
+        this.list = [...laid.filter((t) => t.pin), ...laid.filter((t) => !t.pin)];
+        for (const [id, par] of wanted) {
+            const t = this.byId(id);
+            t.par = !t.pin && par !== id && this.byId(par) ? par : null;
+        }
         this.retree();
+        for (const [id, par] of wanted) {
+            assert.equal(this.byId(id).par, this.byId(id).pin ? null : par, `${this.name}: layout re-parented a tab`);
+        }
+        return true;
+    }
+
+    async set(id, change) {
+        if (!this.door) {
+            return undefined;
+        }
+        const tab = this.byId(id);
+        if ('color' in change) {
+            tab.color = change.color;
+        }
+        if ('name' in change) {
+            tab.name = change.name;
+        }
+        return true;
     }
 
     scan() {
         for (const t of this.list) {
             t.sid ??= `${this.name}${t.id}`;
         }
+        const tree = (t) =>
+            this.door ? { par: this.sidOf(t.par), fold: t.folded === true, color: t.color, name: t.name } : {};
         const local = this.list.map((t) => ({
             sid: t.sid,
             u: t.u,
             user: t.user === true,
-            fold: this.folds ? t.folded === true : undefined,
             t: t.t,
             pin: t.pin,
-            par: this.sidOf(t.par),
-            win: 1
+            win: 1,
+            ...tree(t)
         }));
-        const opts = { now: this.now, order: !this.state.frozen, pending: this.pending };
-        const changed = capture(this.state, local, opts);
+        const changed = capture(this.state, local, { order: !this.state.frozen });
         this.list.forEach((t) => (t.user = false));
         return changed;
     }
@@ -241,7 +304,9 @@ class FakeBrowser {
     view() {
         const u = (t) => this.state.model[t.sid]?.u ?? t.u;
         const line = (t) => `${t.pin ? 'P ' : ''}${u(t)}${t.par === null ? '' : ` < ${u(this.byId(t.par))}`}`;
-        return this.list.map((t) => line(t) + (t.folded ? ' [folded]' : ''));
+        const looks = (t) =>
+            `${t.folded ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.name ? ` "${t.name}"` : ''}`;
+        return this.list.map((t) => line(t) + looks(t));
     }
 
     // every tab shows the address of its record, unless its page wandered off by itself
@@ -350,30 +415,6 @@ test('a browser that joins puts its own tabs after the ones already mirrored', a
     );
 });
 
-test('tree keeps a parent only where the list is a depth-first walk', () => {
-    const seq = [
-        { sid: 'a', par: null },
-        { sid: 'b', par: 'a' },
-        { sid: 'c', par: 'b' },
-        { sid: 'd', par: 'a' },
-        { sid: 'e', par: 'b' },
-        { sid: 'p', par: null, pin: true },
-        { sid: 'f', par: 'p' }
-    ];
-    assert.deepEqual(
-        [...tree(seq)],
-        [
-            ['a', null],
-            ['b', 'a'],
-            ['c', 'b'],
-            ['d', 'a'],
-            ['e', null],
-            ['p', null],
-            ['f', null]
-        ]
-    );
-});
-
 test('a first sync is the union of both browsers', async () => {
     const a = new FakeBrowser('a');
     const b = new FakeBrowser('b');
@@ -453,23 +494,31 @@ test('a branch is never folded over the tab in front', async () => {
     assert.ok(b.list[0].folded);
 });
 
-test('a browser that cannot be asked about folds changes none and loses none', async () => {
+test('a browser whose tree extension does not answer changes no structure and loses none', async () => {
     const a = new FakeBrowser('a');
     const b = new FakeBrowser('b');
-    b.folds = false;
+    b.door = false;
     const { parent, child } = family(a);
+    a.paint(child, 'blue', 'Child');
     await sync(a, b);
+    assert.deepEqual(
+        b.list.map((t) => [t.u, t.par, t.color]),
+        [
+            ['https://a.example/parent', null, null],
+            ['https://a.example/child', null, null],
+            ['https://a.example/other', null, null]
+        ]
+    );
     a.setFold(parent, true);
     b.go(b.list[2].id, 'https://b.example/elsewhere');
     await sync(a, b);
     assert.ok(a.byId(parent).folded && !b.list[0].folded);
-    // once it can be asked, a branch folded there before wins over the unfolded record, and the reverse
-    a.setFold(parent, false);
+    assert.equal(a.state.model[a.list[2].sid].u, 'https://b.example/elsewhere');
+    // once it answers, the tree catches up and nothing that b had is taken for a change
+    b.door = true;
     await sync(a, b);
-    b.list[0].folded = true;
-    b.folds = true;
-    await sync(a, b);
-    assert.ok(a.byId(parent).folded && b.list[0].folded);
+    same(a, b);
+    assert.ok(a.byId(parent).folded && a.byId(child).color === 'blue');
     a.close(child);
     await sync(a, b);
     same(a, b);
@@ -506,7 +555,7 @@ test('a child rebuilt after its parent was closed goes where the parent was', as
     assert.deepEqual(b.view(), ['https://a.example/first', 'https://a.example/child', 'https://a.example/last']);
 });
 
-test('a branch that moves is rebuilt, never dragged tab by tab', async () => {
+test('a branch that moves keeps its tabs: nothing is closed or reopened', async () => {
     const a = new FakeBrowser('a');
     const b = new FakeBrowser('b');
     const first = a.open('https://a.example/first');
@@ -514,23 +563,100 @@ test('a branch that moves is rebuilt, never dragged tab by tab', async () => {
     a.open('https://a.example/child', parent);
     a.open('https://a.example/grandchild', a.list[2].id);
     await sync(a, b);
+    const ids = b.list.map((t) => t.id).sort();
     a.dragBranch(parent, first);
     await sync(a, b);
     same(a, b);
+    assert.deepEqual(b.list.map((t) => t.id).sort(), ids);
+    assert.equal(b.closed, 0);
 });
 
-test('a tab that loses its parent is not believed until it stays that way', () => {
+test('a loaded tab is nested and taken out of its branch in place', async () => {
     const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
     const parent = a.open('https://a.example/parent');
-    const child = a.open('https://a.example/child', parent);
+    const tab = a.open('https://a.example/tab');
+    await sync(a, b);
+    const copy = b.list[1];
+    Object.assign(copy, { loaded: true, active: true });
+    a.nest(tab, parent);
+    await sync(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/parent', 'https://a.example/tab < https://a.example/parent']);
+    a.dragBranch(tab, parent);
+    await sync(a, b);
+    same(a, b);
+    assert.ok(b.byId(copy.id) === copy && copy.loaded && b.closed === 0);
+});
+
+test('sections carry over: a pinned tab heads a branch that folds and loses tabs', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const [head, x, y] = ['head', 'x', 'y', 'z'].map((n) => a.open(`https://a.example/${n}`));
+    await sync(a, b);
+    a.section(head, [x, y]);
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), [
+        'P https://a.example/head',
+        'https://a.example/x < https://a.example/head',
+        'https://a.example/y < https://a.example/head',
+        'https://a.example/z'
+    ]);
+    a.setFold(head, true);
+    await sync(a, b);
+    same(a, b);
+    // a tab dragged out of the folded section's neighbour list, then one nested into it on b
+    a.dragBranch(x);
+    b.nest(b.list.find((t) => t.u.endsWith('/z')).id, b.list[0].id);
+    await sync(a, b);
+    same(a, b);
+    assert.ok(a.list[0].folded);
+    assert.deepEqual(
+        a.view().map((l) => l.replace(' [folded]', '')),
+        [
+            'P https://a.example/head',
+            'https://a.example/y < https://a.example/head',
+            'https://a.example/z < https://a.example/head',
+            'https://a.example/x'
+        ]
+    );
+    assert.equal(a.closed + b.closed, 0);
+});
+
+test('colors and titles carry over, also to a copy opened later', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const one = a.open('https://a.example/1');
+    await sync(a, b);
+    a.paint(one, 'red', 'Mine');
+    await sync(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1 #red "Mine"']);
+    b.paint(b.list[0].id, null, null);
+    const two = a.open('https://a.example/2');
+    a.paint(two, 'green');
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(a.view(), ['https://a.example/1', 'https://a.example/2 #green']);
+});
+
+test('a record from a version without colors does not wipe them', async () => {
+    const a = new FakeBrowser('a');
+    const one = a.open('https://a.example/1');
+    a.paint(one, 'red');
     a.scan();
-    const sid = a.byId(child).sid;
-    const local = () => a.list.map((t) => ({ sid: t.sid, u: t.u, t: t.t, pin: t.pin, par: null, win: 1 }));
-    const pending = new Map();
-    assert.deepEqual(capture(a.state, local(), { now: 0, order: true, pending }), []);
-    assert.deepEqual(capture(a.state, local(), { now: 1000, order: true, pending }), []);
-    assert.deepEqual(capture(a.state, local(), { now: 9000, order: true, pending }), [sid]);
-    assert.equal(a.state.model[sid].par, null);
+    const old = structuredClone(a.state.model[a.byId(one).sid]);
+    delete old.color;
+    delete old.name;
+    old.v = [old.v[0] + 1, 'z'];
+    merge(a.state, [old]);
+    assert.equal(a.state.model[old.sid].color, undefined);
+    assert.deepEqual(a.scan(), []);
+    await reconcile(a.state, a, { present: true, mainWin: 1 });
+    assert.equal(a.byId(one).color, 'red');
+    // the field is filled from what this browser shows once it is seen as new
+    delete a.state.shadow[old.sid].color;
+    assert.deepEqual(a.scan(), [old.sid]);
+    assert.equal(a.state.model[old.sid].color, 'red');
 });
 
 test('a child that becomes the parent of its parent stays where it was', async () => {
@@ -543,25 +669,12 @@ test('a child that becomes the parent of its parent stays where it was', async (
     a.open('https://a.example/last');
     await sync(a, b);
     const bottom = a.list[3].id;
-    // the child dragged out above its parent, then the parent onto it, before the first move is
-    // believed; a tab switch in between applies the records, which freezes the order
+    // the child dragged out above its parent, then the parent onto it, with a tab switch in
+    // between that applies the records
     a.dragBranch(bottom, top);
     a.scan();
-    assert.equal((await reconcile(a.state, a, { present: true, mainWin: 1 })).unsafe, true);
-    a.now += 500;
+    assert.equal((await reconcile(a.state, a, { present: true, mainWin: 1 })).unsafe, false);
     a.nest(top, bottom);
-    a.scan();
-    const { order } = arrange(a.state.model);
-    assert.deepEqual(
-        order.map((it) => it.u),
-        [
-            'https://a.example/first',
-            'https://a.example/second',
-            'https://a.example/top',
-            'https://a.example/bottom',
-            'https://a.example/last'
-        ]
-    );
     await sync(a, b);
     same(a, b);
     assert.deepEqual(a.view(), [
@@ -637,7 +750,7 @@ test('random use of both browsers always converges', async () => {
             const br = rnd(3) ? a : b;
             const pick = () => br.list[rnd(br.list.length)];
             const unpinned = br.list.filter((t) => !t.pin);
-            const op = br.list.length < 3 ? 0 : rnd(10);
+            const op = br.list.length < 3 ? 0 : rnd(14);
             if (op <= 1) {
                 br.open(`https://x.example/${++n}`, op && unpinned.length ? unpinned[rnd(unpinned.length)].id : null);
             } else if (op === 2) {
@@ -655,23 +768,40 @@ test('random use of both browsers always converges', async () => {
                 );
                 br.dragBranch(tab.id, roots.length ? roots[rnd(roots.length)].id : null);
             } else if (op === 6 && unpinned.length > 1) {
+                // under a pinned tab too: that makes a section
                 const tab = unpinned[rnd(unpinned.length)];
-                const start = br.list.indexOf(tab);
-                const outside = unpinned.filter(
-                    (t) => br.list.indexOf(t) < start || br.list.indexOf(t) > br.branchEnd(tab.id)
-                );
+                const branch = new Set([tab, ...br.under(tab.id)]);
+                const outside = br.list.filter((t) => !branch.has(t));
                 if (outside.length) {
                     br.nest(tab.id, outside[rnd(outside.length)].id);
                 }
             } else if (op === 7) {
                 br.list.forEach((t) => (t.active = false));
                 Object.assign(pick(), { active: true, loaded: true });
+            } else if (op === 8 && unpinned.length > 2) {
+                const head = pick();
+                const rest = unpinned.filter((t) => t !== head && !br.under(t.id).includes(head));
+                br.section(
+                    head.id,
+                    rest.slice(0, 1 + rnd(2)).map((t) => t.id)
+                );
             } else if (op === 9) {
                 const parents = br.list.filter((t) => br.under(t.id).length);
                 if (parents.length) {
                     const tab = parents[rnd(parents.length)];
                     br.setFold(tab.id, !tab.folded);
                 }
+            } else if (op === 10) {
+                const colors = [null, 'red', 'blue', '#a0b0c0'];
+                br.paint(pick().id, colors[rnd(4)], rnd(2) ? null : `name ${++n}`);
+            } else if (op === 11) {
+                // dragged out of its branch or section
+                const nested = br.list.filter((t) => t.par !== null);
+                if (nested.length) {
+                    br.dragBranch(nested[rnd(nested.length)].id);
+                }
+            } else if (op === 12 && rnd(4) === 0) {
+                b.door = !b.door;
             }
             if (rnd(3) === 0 && !(await sync(a, b))) {
                 same(a, b);
@@ -681,9 +811,55 @@ test('random use of both browsers always converges', async () => {
         for (const br of [a, b]) {
             br.list.forEach((t) => Object.assign(t, { active: false, loaded: false }));
         }
+        b.door = true;
         await sync(a, b);
         same(a, b);
         a.caughtUp();
         b.caughtUp();
     }
+});
+
+test('a tab pinned on one side is the last pinned tab on both, and stays there', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const ids = [1, 2, 3, 4, 5].map((n) => a.open(`https://a.example/${n}`));
+    for (const id of ids.slice(0, 3)) {
+        a.setPin(id, true);
+    }
+    await sync(a, b);
+    a.setPin(ids[4], true);
+    const want = a.view();
+    assert.equal(want[3], 'P https://a.example/5');
+    await sync(a, b);
+    assert.deepEqual(a.view(), want);
+    same(a, b);
+});
+
+test('state from 0.1.3, which had no colors or titles and dropped pinned parents, moves on without closing a tab', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const [head, x, y, z] = ['head', 'x', 'y', 'z'].map((n) => a.open(`https://a.example/${n}`));
+    a.nest(z, y);
+    await sync(a, b);
+    for (const { state } of [a, b]) {
+        for (const it of Object.values(state.model)) {
+            delete it.color;
+            delete it.name;
+        }
+        for (const sh of Object.values(state.shadow)) {
+            delete sh.color;
+            delete sh.name;
+        }
+    }
+    a.section(head, [x]);
+    a.paint(y, 'red');
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), [
+        'P https://a.example/head',
+        'https://a.example/x < https://a.example/head',
+        'https://a.example/y #red',
+        'https://a.example/z < https://a.example/y'
+    ]);
+    assert.equal(a.closed + b.closed, 0);
 });

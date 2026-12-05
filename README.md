@@ -4,12 +4,11 @@ Keeps the open tabs of two Firefox-based browsers the same in real time, through
 
 ## Features
 
-- A tab opened, closed, navigated, pinned, moved or nested on one machine changes the same way on the other, usually within a few seconds.
+- A tab opened, closed, navigated, pinned, moved, nested, folded, colored or renamed on one machine changes the same way on the other, usually within a second.
 - Mirrored tabs are created unloaded: the mirror itself never fetches a page. (The browser loads pinned tabs at every start, mirrored or not.)
 - A page that changes its own address in the background, like a web app or a login redirect, is not sent. Only the tab you are looking at can send a new address.
 - A loaded tab is never swapped out when its address changes on the other machine: it keeps running and follows when you look at it.
-- Works with [Sidebery](https://github.com/mbnuqw/sidebery): nesting is read from and written through the opener of each tab, and a branch is rebuilt rather than dragged apart.
-- Folded branches are mirrored too where Sidebery is the fork [MattFor/sidebery](https://github.com/MattFor/sidebery); stock Sidebery cannot be asked about folds, and then they stay per machine.
+- Works through the Sidebery fork [MattFor/sidebery](https://github.com/MattFor/sidebery), which lets other extensions read and lay out its tree. Nesting, pinned sections, folded branches, tab colors and custom titles are mirrored, and a tab is moved in place: nothing is closed, reopened or reloaded for it. Stock Sidebery cannot be asked, and then the tree stays per machine.
 - Quitting the browser, closing a window or a crash closes nothing on the other machine. Only closing a tab does.
 - Changes made while the machines cannot reach each other are merged when they can; for the same tab the later change wins.
 - No third party: each machine runs a small relay, the browser talks to its own over loopback, and the two relays talk over your tailnet with a shared token.
@@ -44,14 +43,14 @@ There is nothing to operate. The toolbar button shows `!` while the relay on thi
 
 ### What is mirrored
 
-Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order and parent. Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
+Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order, parent (a pinned tab can head a branch), folded branches, and Sidebery's custom color and title. Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
 
 ### Limits
 
 - Both machines must be on at the same time at some point for changes to cross. Whatever one did alone arrives when they meet.
-- The tab you are looking at is never replaced under you. If the other machine navigates it, it follows when you are at this machine, and a change to its place in the tree waits until you switch tabs.
+- The tab you are looking at is never replaced under you. If the other machine navigates it, it follows when you are at this machine. A branch that holds it is not folded until you switch tabs.
 - A loaded tab that follows goes to the other machine's address the moment you select it, so anything typed into its old page and not saved is gone.
-- A tab re-nested on one machine is closed and reopened unloaded on the other, because an extension can only set a tab's parent when creating it.
+- The tree changes only in a window whose Sidebery sidebar is open; elsewhere it waits until the sidebar opens.
 - Tabs of a second window are mirrored into the other machine's main window. Closing that window leaves them open elsewhere, and they return at the next start.
 - A tab closed on one machine while the other was away for more than 30 days comes back.
 
@@ -62,7 +61,7 @@ npm test       # sync logic, with a simulated pair of browsers
 npm run e2e    # two real browsers with Sidebery on a private display
 ```
 
-`e2e` needs Waterfox with Sidebery installed in a local profile, and `xlab` from [agent-tools](https://github.com/MattFor/agent-tools).
+`e2e` needs Waterfox, a build of the Sidebery fork (`SIDEBERY_XPI`, or the fork installed in a local profile), and `xlab` from [agent-tools](https://github.com/MattFor/agent-tools).
 
 ## Removal
 
