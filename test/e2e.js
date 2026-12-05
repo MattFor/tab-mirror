@@ -51,7 +51,7 @@ const SNAP = `const tabs = (await browser.tabs.query({})).sort((a, b) => a.windo
     }
     return tabs.map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active,
         par: tree[t.id]?.parentId ?? -1, fold: tree[t.id]?.folded === true, color: tree[t.id]?.color ?? null, title: tree[t.id]?.title ?? null,
-        sep: tree[t.id]?.sep ?? null, sepFold: tree[t.id]?.sepFolded === true }))`;
+        sep: tree[t.id]?.sep ?? null, sepFold: tree[t.id]?.sepFolded === true, sepEnd: tree[t.id]?.sepEnd === true }))`;
 // the name of a test page; an "app" page is the same tab whatever address it gave itself
 const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length).replace(/^(app\w*)-\d+$/, '$1') : null);
 
@@ -64,7 +64,7 @@ async function view(inst) {
     const byId = new Map(all.map((t) => [t.id, t]));
     const looks = (t) =>
         `${t.fold ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.title ? ` "${t.title}"` : ''}` +
-        `${t.sep !== null ? ` ={${t.sep}${t.sepFold ? '+' : ''}}` : ''}`;
+        `${t.sep !== null ? ` ={${t.sep}${t.sepFold ? '+' : ''}}` : ''}${t.sepEnd ? ' =}' : ''}`;
     return all.map(
         (t) => `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.par) ? ` < ${nameOf(byId.get(t.par))}` : ''}${looks(t)}`
     );
@@ -442,6 +442,30 @@ async function main() {
         rig.focus('B');
         assert.equal(await door('B', { type: 'sidebery-set', name: 's1', sep: null }), true);
         await until('removed on A', async () => !(await view('A')).some((t) => t.includes('={')));
+    });
+
+    await step('a container end goes both ways', async () => {
+        const ends = (v) => v.filter((t) => t.endsWith(' =}')).map((t) => t.split(' ')[0]);
+        for (const name of ['h1', 'h2', 'h3']) await open('A', name);
+        await mirrored('h1 to h3 opened', has('h3'));
+        await door('A', { type: 'sidebery-set', name: 'h1', sep: 'Box' });
+        await door('A', { type: 'sidebery-set', name: 'h2', sepEnd: true });
+        await mirrored('Box from h1 to h2', (v) => v.includes('h1 ={Box}') && ends(v).join() === 'h2');
+        rig.focus('B');
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'h2', sepEnd: false }), true);
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'h3', sepEnd: true }), true);
+        await mirrored('the end on h3 on both', (v) => v.includes('h1 ={Box}') && ends(v).join() === 'h3');
+        // B's unloaded copy of the last tab is swapped for one at the new address: one end, there
+        rig.focus('A');
+        await go('A', 'h3', 'h3b');
+        await mirrored('the end on h3b only', (v) => ends(v).join() === 'h3b' && !has('h3')(v));
+        await sleep(3000);
+        await mirrored('still only on h3b', (v) => v.includes('h1 ={Box}') && ends(v).join() === 'h3b');
+        // closed, it hands the end to the tab before it, once on both
+        await close('A', 'h3b');
+        await mirrored('the end handed to h2 on both', (v) => ends(v).join() === 'h2' && !has('h3b')(v));
+        for (const name of ['h1', 'h2']) await close('A', name);
+        await mirrored('h1, h2 closed', (v) => !has('h1')(v) && !has('h2')(v));
     });
 
     await step('a separator stays single when its tab is swapped or closed', async () => {

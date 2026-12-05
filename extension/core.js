@@ -1,10 +1,10 @@
 // Sync logic without browser APIs, shared by the background page and the unit tests.
 //
-// state.model:  sid -> record { sid, u, t, pin, par, pos, fold, color, name, sep, sepFold, v: [counter, client], del?, d? }
-// state.shadow: sid -> { u, pin, par, pos, fold, color, name, sep, sepFold } as last agreed between this browser and the model.
+// state.model:  sid -> record { sid, u, t, pin, par, pos, fold, color, name, sep, sepFold, sepEnd, v: [counter, client], del?, d? }
+// state.shadow: sid -> { u, pin, par, pos, fold, color, name, sep, sepFold, sepEnd } as last agreed between this browser and the model.
 // A field where the browser differs from the shadow changed here; one where the model differs
-// from the shadow changed elsewhere. The tree (par, fold, color, name, and the named separator
-// drawn above a pinned tab: sep, sepFold) comes from the tree
+// from the shadow changed elsewhere. The tree (par, fold, color, name, the named separator drawn
+// above a tab: sep, sepFold, and the end of a container: sepEnd) comes from the tree
 // extension; in a window where it does not answer those fields are unknown (undefined) and
 // nothing structural changes there.
 
@@ -13,9 +13,9 @@ export const SYNCABLE = /^https?:\/\//;
 export const BLANK = 'about:newtab';
 const COLOR = /^[\w#-]{1,32}$/;
 // what the tree extension keeps for a tab besides its parent; null is "none", undefined "not known"
-const LOOKS = ['fold', 'color', 'name', 'sep', 'sepFold'];
+const LOOKS = ['fold', 'color', 'name', 'sep', 'sepFold', 'sepEnd'];
 // what the tree extension sets with one call
-const SET = ['color', 'name', 'sep', 'sepFold'];
+const SET = ['color', 'name', 'sep', 'sepFold', 'sepEnd'];
 const SEP_MAX = 100;
 
 export function newer(a, b) {
@@ -48,6 +48,7 @@ function clean(it) {
     // nor separators
     const sep = it.sep === null || (typeof it.sep === 'string' && it.sep.length <= SEP_MAX);
     const sepFold = typeof it.sepFold === 'boolean';
+    const sepEnd = typeof it.sepEnd === 'boolean';
     return {
         sid: it.sid,
         v: it.v,
@@ -60,7 +61,8 @@ function clean(it) {
         ...(color && { color: it.color }),
         ...(name && { name: it.name === null ? null : it.name.slice(0, 300) }),
         ...(sep && { sep: it.sep }),
-        ...(sepFold && { sepFold: it.sepFold })
+        ...(sepFold && { sepFold: it.sepFold }),
+        ...(sepEnd && { sepEnd: it.sepEnd })
     };
 }
 
@@ -174,9 +176,9 @@ export function capture(state, local, opts) {
             }
             it = model[tab.sid] = { sid: tab.sid, u: tab.u, t: tab.t, pin: tab.pin, par: tab.par ?? null };
             Object.assign(it, { fold: tab.fold === true, color: tab.color ?? null, name: tab.name ?? null });
-            Object.assign(it, { sep: tab.sep ?? null, sepFold: tab.sepFold === true });
+            Object.assign(it, { sep: tab.sep ?? null, sepFold: tab.sepFold === true, sepEnd: tab.sepEnd === true });
             shadow[tab.sid] = { u: it.u, pin: it.pin, par: tab.par, fold: tab.fold, color: tab.color, name: tab.name };
-            Object.assign(shadow[tab.sid], { sep: tab.sep, sepFold: tab.sepFold });
+            Object.assign(shadow[tab.sid], { sep: tab.sep, sepFold: tab.sepFold, sepEnd: tab.sepEnd });
             dirty.add(tab.sid);
             joined.add(tab.sid);
             continue;
@@ -453,7 +455,12 @@ export async function reconcile(state, browser, ctx) {
             todo.unsafe = true;
         }
     }
+    const marked = (r) => r && ((r.sep !== undefined && r.sep !== null) || r.sepEnd === true);
     for (const { id, sid } of todo.remove) {
+        // a tab closed only to be swapped hands no separator or end on: its copy has them
+        if (open(sid) && (marked(shadow[sid]) || marked(model[sid]))) {
+            await browser.set(id, { sep: null, sepEnd: false });
+        }
         // a tab closed only to be swapped should not sit in the user's list of closed tabs
         await browser.remove(id, open(sid));
         if (!open(sid)) {

@@ -119,7 +119,8 @@ async function read() {
             name: node && (node.title ?? null),
             // a fork from before separators says nothing of them: unknown, not "none"
             sep: node && 'sep' in node ? node.sep : undefined,
-            sepFold: node && typeof node.sepFolded === 'boolean' ? node.sepFolded : undefined
+            sepFold: node && typeof node.sepFolded === 'boolean' ? node.sepFolded : undefined,
+            sepEnd: node && typeof node.sepEnd === 'boolean' ? node.sepEnd : undefined
         };
     });
 }
@@ -234,8 +235,8 @@ const view = {
         return typeof done === 'boolean' ? done : undefined;
     },
 
-    async set(id, { color, name, sep, sepFold }) {
-        const msg = { type: 'sidebery-set', tabId: id, color, title: name, sep, sepFolded: sepFold };
+    async set(id, { color, name, sep, sepFold, sepEnd }) {
+        const msg = { type: 'sidebery-set', tabId: id, color, title: name, sep, sepFolded: sepFold, sepEnd };
         return (await ask(msg)) === true;
     }
 };
