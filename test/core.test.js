@@ -248,6 +248,11 @@ class FakeBrowser {
         if (!this.door) {
             return undefined;
         }
+        // a sidebar that has not caught up refuses once
+        if (this.refuseLayout) {
+            this.refuseLayout = false;
+            return false;
+        }
         const wanted = new Map(seq.map((s) => [s.id, s.par]));
         const riders = new Map();
         let lead = null;
@@ -740,6 +745,13 @@ test('a container end stays single when its unloaded copy is swapped', async () 
     await sync(a, b);
     same(a, b);
     assert.deepEqual(b.view(), ['https://a.example/1 ={Box}', 'https://a.example/2', 'https://a.example/3b =}']);
+    // also when the sidebar refuses the layout of the swap once: the copy gets its marks later
+    Object.assign(a.byId(one), { u: 'https://a.example/1b', user: true });
+    b.refuseLayout = true;
+    await sync(a, b);
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1b ={Box}', 'https://a.example/2', 'https://a.example/3b =}']);
 });
 
 test('a record from a version without colors does not wipe them', async () => {

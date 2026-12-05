@@ -436,6 +436,10 @@ export async function reconcile(state, browser, ctx) {
         fresh.add(sid);
         settle(state, sid, ['u', 'pin']);
         shadow[sid].fold = false; // a new tab starts unfolded
+        // what it shows is not known until set: a copy left unset now is not read as cleared
+        for (const f of SET) {
+            delete shadow[sid][f];
+        }
     }
     const ready = new Set(); // tabs whose window has the tree the records ask for
     for (const { win, want, layout } of todo.windows) {
