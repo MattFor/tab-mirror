@@ -431,6 +431,16 @@ async function main() {
         await until('cleared on A', async () => (await view('A')).includes('s3 < s1'));
     });
 
+    await step('closing an open section head keeps its branch on both, out of the section', async () => {
+        await delay(
+            'open the section',
+            () => door('A', { type: 'sidebery-fold', name: 's1', folded: false }),
+            (v) => v.includes('P s1')
+        );
+        await close('A', 's1');
+        await mirrored('head closed, s3 kept as a root on both', (v) => v.includes('s3') && !has('s1')(v));
+    });
+
     await step('closing a parent never takes its children along on the other machine', async () => {
         await open('A', 'q1');
         await open('A', 'q2', 'q1');
