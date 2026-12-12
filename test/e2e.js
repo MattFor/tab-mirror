@@ -51,7 +51,7 @@ const SNAP = `const tabs = (await browser.tabs.query({})).sort((a, b) => a.windo
     }
     return tabs.map((t) => ({ id: t.id, index: t.index, url: t.url, pin: t.pinned, unloaded: t.discarded, active: t.active,
         par: tree[t.id]?.parentId ?? -1, fold: tree[t.id]?.folded === true, color: tree[t.id]?.color ?? null, title: tree[t.id]?.title ?? null,
-        sep: tree[t.id]?.sep ?? null, sepFold: tree[t.id]?.sepFolded === true, sepEnd: tree[t.id]?.sepEnd === true }))`;
+        seps: tree[t.id]?.seps ?? [], ends: tree[t.id]?.sepEnds ?? 0 }))`;
 // the name of a test page; an "app" page is the same tab whatever address it gave itself
 const nameOf = (t) => (t.url.startsWith(base) ? t.url.slice(base.length).replace(/^(app\w*)-\d+$/, '$1') : null);
 
@@ -64,7 +64,8 @@ async function view(inst) {
     const byId = new Map(all.map((t) => [t.id, t]));
     const looks = (t) =>
         `${t.fold ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.title ? ` "${t.title}"` : ''}` +
-        `${t.sep !== null ? ` ={${t.sep}${t.sepFold ? '+' : ''}}` : ''}${t.sepEnd ? ' =}' : ''}`;
+        t.seps.map((h) => ` ={${h.name}${h.folded ? '+' : ''}}`).join('') +
+        ' =}'.repeat(t.ends);
     return all.map(
         (t) => `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.par) ? ` < ${nameOf(byId.get(t.par))}` : ''}${looks(t)}`
     );
@@ -466,6 +467,36 @@ async function main() {
         await mirrored('the end handed to h2 on both', (v) => ends(v).join() === 'h2' && !has('h3b')(v));
         for (const name of ['h1', 'h2']) await close('A', name);
         await mirrored('h1, h2 closed', (v) => !has('h1')(v) && !has('h2')(v));
+    });
+
+    await step('containers in containers go both ways', async () => {
+        const marks = (v) => v.filter((t) => /^n\d/.test(t)).join(' | ');
+        for (const name of ['n1', 'n2', 'n3']) await open('A', name);
+        await mirrored('n1 to n3 opened', has('n3'));
+        // Out holds n1 to n3, In holds n1 and n2 and is folded
+        const heads = [
+            { name: 'Out', box: true },
+            { name: 'In', box: true, folded: true }
+        ];
+        assert.equal(await door('A', { type: 'sidebery-set', name: 'n1', seps: heads }), true);
+        assert.equal(await door('A', { type: 'sidebery-set', name: 'n2', sepEnds: 1 }), true);
+        assert.equal(await door('A', { type: 'sidebery-set', name: 'n3', sepEnds: 1 }), true);
+        await mirrored('Out and In on both', (v) => marks(v) === 'n1 ={Out} ={In+} | n2 =} | n3 =}');
+        // from the other side: In now ends with Out on n3, and a separator stands above n2
+        rig.focus('B');
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'n2', sepEnds: 0 }), true);
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'n3', sepEnds: 2 }), true);
+        const sep = [{ name: 'Mid', box: false }];
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'n2', seps: sep }), true);
+        await mirrored('both ends on n3, Mid above n2', (v) => marks(v) === 'n1 ={Out} ={In+} | n2 ={Mid} | n3 =} =}');
+        // closed on A, the tab that ends both hands both ends on, once on each side
+        rig.focus('A');
+        await close('A', 'n3');
+        await mirrored('both ends handed to n2', (v) => marks(v) === 'n1 ={Out} ={In+} | n2 ={Mid} =} =}');
+        await sleep(3000);
+        await mirrored('still so', (v) => marks(v) === 'n1 ={Out} ={In+} | n2 ={Mid} =} =}');
+        for (const name of ['n1', 'n2']) await close('A', name);
+        await mirrored('n1, n2 closed', (v) => !has('n1')(v) && !has('n2')(v));
     });
 
     await step('a separator stays single when its tab is swapped or closed', async () => {

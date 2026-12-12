@@ -43,7 +43,7 @@ There is nothing to operate. The toolbar button shows `!` while the relay on thi
 
 ### What is mirrored
 
-Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order, parent (a pinned tab can head a branch), folded branches, Sidebery's custom color and title, and its named separators and containers in any tab list (folded or not). Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
+Tabs of normal windows that show an `http` or `https` page, and empty tabs: address, title, pinned state, order, parent (a pinned tab can head a branch), folded branches, Sidebery's custom color and title, and its named separators and containers in any tab list (folded or not, containers inside containers too). Private windows, other internal pages (settings, add-ons, local files) and container assignment are not; a mirrored tab opens in the default container.
 
 ### Limits
 
@@ -51,6 +51,7 @@ Tabs of normal windows that show an `http` or `https` page, and empty tabs: addr
 - The tab you are looking at is never replaced under you. If the other machine navigates it, it follows when you are at this machine. A branch that holds it is not folded until you switch tabs.
 - A loaded tab that follows goes to the other machine's address the moment you select it, so anything typed into its old page and not saved is gone.
 - The tree changes only in a window whose Sidebery sidebar is open; elsewhere it waits until the sidebar opens.
+- Separators and containers need build 5.7.0.914 or later of the Sidebery fork on both machines. With an older build they are not mirrored.
 - Tabs of a second window are mirrored into the other machine's main window. Closing that window leaves them open elsewhere, and they return at the next start.
 - A tab closed on one machine while the other was away for more than 30 days comes back.
 

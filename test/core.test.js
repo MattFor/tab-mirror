@@ -13,6 +13,7 @@ class FakeBrowser {
         this.state = { client: name, clock: 0, model: {}, shadow: {}, frozen: false };
         this.now = 0;
         this.door = true; // the tree extension answers
+        this.marks = true; // and it knows nested containers
         this.closed = 0; // tabs the mirror closed
     }
 
@@ -111,9 +112,8 @@ class FakeBrowser {
             loaded: sid === null,
             color: null,
             name: null,
-            sep: null,
-            sepFold: false,
-            sepEnd: false
+            seps: null,
+            ends: 0
         };
         this.list.splice(parentId === null ? this.list.length : this.childAt(parentId), 0, tab);
         this.retree();
@@ -124,8 +124,8 @@ class FakeBrowser {
         const tab = this.byId(id);
         // like the fork, a closed container end hands its mark to the tab before it
         const at = this.list.indexOf(tab);
-        if (this.door && tab.sepEnd && tab.sep === null && at > 0 && !this.list[at - 1].sepEnd) {
-            this.list[at - 1].sepEnd = true;
+        if (this.door && tab.ends && tab.seps === null && at > 0 && !this.list[at - 1].ends) {
+            this.list[at - 1].ends = tab.ends;
         }
         for (const t of this.list) {
             if (t.par === id) {
@@ -290,16 +290,16 @@ class FakeBrowser {
         if ('name' in change) {
             tab.name = change.name;
         }
-        if ('sep' in change) {
-            tab.sep = change.sep;
+        // a fork from before nested containers takes no heads and says so
+        const set = { ...change };
+        for (const f of ['seps', 'ends']) {
+            if (f in change && this.marks) {
+                tab[f] = change[f];
+            } else {
+                delete set[f];
+            }
         }
-        if ('sepFold' in change) {
-            tab.sepFold = change.sepFold;
-        }
-        if ('sepEnd' in change) {
-            tab.sepEnd = change.sepEnd;
-        }
-        return true;
+        return this.marks ? true : set;
     }
 
     scan() {
@@ -313,9 +313,7 @@ class FakeBrowser {
                       fold: t.folded === true,
                       color: t.color,
                       name: t.name,
-                      sep: t.sep,
-                      sepFold: t.sepFold,
-                      sepEnd: t.sepEnd
+                      ...(this.marks && { seps: t.seps, ends: t.ends })
                   }
                 : {};
         const local = this.list.map((t) => ({
@@ -338,7 +336,8 @@ class FakeBrowser {
         const line = (t) => `${t.pin ? 'P ' : ''}${u(t)}${t.par === null ? '' : ` < ${u(this.byId(t.par))}`}`;
         const looks = (t) =>
             `${t.folded ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.name ? ` "${t.name}"` : ''}` +
-            `${t.sep !== null ? ` ={${t.sep}${t.sepFold ? '+' : ''}}` : ''}${t.sepEnd ? ' =}' : ''}`;
+            (t.seps ?? []).map((h) => ` ={${h.name}${h.folded ? '+' : ''}}`).join('') +
+            ' =}'.repeat(t.ends);
         return this.list.map((t) => line(t) + looks(t));
     }
 
@@ -678,25 +677,129 @@ test('separators carry over, folded or not; a version without them wipes none', 
     const one = a.open('https://a.example/1');
     a.open('https://a.example/2');
     await sync(a, b);
-    Object.assign(a.byId(one), { sep: 'Dev', sepFold: true });
+    a.byId(one).seps = [{ name: 'Dev', folded: true, box: false }];
     await sync(a, b);
     assert.deepEqual(b.view(), ['https://a.example/1 ={Dev+}', 'https://a.example/2']);
-    b.list[0].sepFold = false;
+    assert.deepEqual(b.list[0].seps, [{ name: 'Dev', folded: true, box: false }]);
+    b.list[0].seps = [{ name: 'Dev', folded: false, box: false }];
     await sync(a, b);
     same(a, b);
     assert.deepEqual(a.view()[0], 'https://a.example/1 ={Dev}');
 
-    // a record without the fields leaves what this browser shows
+    // a record without the field (0.4 and older) leaves what this browser shows
     const old = structuredClone(a.state.model[a.byId(one).sid]);
-    delete old.sep;
-    delete old.sepFold;
-    old.v = [old.v[0] + 1, 'z'];
+    delete old.seps;
+    Object.assign(old, { sep: null, sepFold: false, v: [old.v[0] + 1, 'z'] });
     merge(a.state, [old]);
     await reconcile(a.state, a, { present: true, mainWin: 1 });
-    assert.equal(a.byId(one).sep, 'Dev');
-    // a name too long for a separator is not taken
-    merge(a.state, [{ ...a.state.model[a.byId(one).sid], sep: 'x'.repeat(101), v: [old.v[0] + 1, 'z'] }]);
-    assert.equal(a.state.model[a.byId(one).sid].sep, undefined);
+    assert.deepEqual(a.byId(one).seps, [{ name: 'Dev', folded: false, box: false }]);
+    // heads that are not a list of well-formed heads are not taken
+    const record = () => a.state.model[a.byId(one).sid];
+    const bad = [
+        [{ name: 'x'.repeat(101) }],
+        [{ name: 1 }],
+        [{ name: 'A', folded: 'yes' }],
+        [{ name: 'A', box: 1 }],
+        Array.from({ length: 17 }, () => ({ name: '' })),
+        'Dev'
+    ];
+    for (const [n, seps] of bad.entries()) {
+        merge(a.state, [{ ...record(), seps, v: [old.v[0] + 1 + n, 'z'] }]);
+        assert.equal(record().seps, undefined);
+    }
+});
+
+test('separators and containers in containers carry over as they are', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const one = a.open('https://a.example/1');
+    const two = a.open('https://a.example/2');
+    const three = a.open('https://a.example/3');
+    await sync(a, b);
+    // Out holds 1 to 3, In holds 1 and 2, a separator stands above 2 inside In
+    a.byId(one).seps = [
+        { name: 'Out', folded: false, box: true },
+        { name: 'In', folded: true, box: true }
+    ];
+    a.byId(two).seps = [{ name: '', folded: false, box: false }];
+    a.byId(two).ends = 1;
+    a.byId(three).ends = 1;
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), [
+        'https://a.example/1 ={Out} ={In+}',
+        'https://a.example/2 ={} =}',
+        'https://a.example/3 =}'
+    ]);
+    assert.deepEqual(
+        b.list.map((t) => t.seps),
+        a.list.map((t) => t.seps)
+    );
+    // both ends now on 3; the inner head unfolds on the other side
+    b.list[1].ends = 0;
+    b.list[2].ends = 2;
+    b.list[0].seps = [
+        { name: 'Out', folded: false, box: true },
+        { name: 'In', folded: false, box: true }
+    ];
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(a.view(), [
+        'https://a.example/1 ={Out} ={In}',
+        'https://a.example/2 ={}',
+        'https://a.example/3 =} =}'
+    ]);
+    // the same heads read again are no change
+    const v = structuredClone(a.state.model[a.byId(one).sid].v);
+    a.byId(one).seps = structuredClone(a.byId(one).seps);
+    await sync(a, b);
+    assert.deepEqual(a.state.model[a.byId(one).sid].v, v);
+});
+
+test('a tree extension that knows no nested containers gets none and wipes none', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    b.marks = false;
+    const one = a.open('https://a.example/1');
+    await sync(a, b);
+    a.byId(one).seps = [{ name: 'Box', folded: false, box: true }];
+    a.byId(one).ends = 1;
+    const two = a.open('https://a.example/2');
+    a.byId(two).seps = [{ name: 'New', folded: false, box: false }];
+    await sync(a, b);
+    await sync(a, b);
+    // nothing arrives there, and what a holds stays
+    assert.deepEqual(
+        b.list.map((t) => [t.seps, t.ends]),
+        [
+            [null, 0],
+            [null, 0]
+        ]
+    );
+    assert.deepEqual(a.view(), ['https://a.example/1 ={Box} =}', 'https://a.example/2 ={New}']);
+    // once it knows them it takes what the records hold
+    b.marks = true;
+    await sync(a, b);
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1 ={Box} =}', 'https://a.example/2 ={New}']);
+    assert.deepEqual(a.view(), b.view());
+});
+
+test('a tab first seen while the tree extension is silent wipes nothing once it answers', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    a.door = false;
+    const one = a.open('https://a.example/1');
+    a.byId(one).seps = [{ name: 'Dev', folded: false, box: false }];
+    a.byId(one).color = 'red';
+    await sync(a, b);
+    assert.equal(a.state.model[a.byId(one).sid].seps, undefined);
+    a.door = true;
+    await sync(a, b);
+    await sync(a, b);
+    assert.deepEqual(a.view(), ['https://a.example/1 #red ={Dev}']);
+    assert.deepEqual(b.view(), a.view());
 });
 
 test('a container end carries over; a version without it wipes none', async () => {
@@ -706,28 +809,30 @@ test('a container end carries over; a version without it wipes none', async () =
     const two = a.open('https://a.example/2');
     a.open('https://a.example/3');
     await sync(a, b);
-    Object.assign(a.byId(one), { sep: 'Work' });
-    Object.assign(a.byId(two), { sepEnd: true });
+    a.byId(one).seps = [{ name: 'Work', folded: false, box: true }];
+    a.byId(two).ends = 1;
     await sync(a, b);
     assert.deepEqual(b.view(), ['https://a.example/1 ={Work}', 'https://a.example/2 =}', 'https://a.example/3']);
     // the end moves to the next tab on the other side
-    b.list[1].sepEnd = false;
-    b.list[2].sepEnd = true;
+    b.list[1].ends = 0;
+    b.list[2].ends = 1;
     await sync(a, b);
     same(a, b);
     assert.deepEqual(a.view().slice(1), ['https://a.example/2', 'https://a.example/3 =}']);
 
-    // a record without the field leaves what this browser shows
+    // a record without the field (0.4 and older) leaves what this browser shows
     const three = a.list[2].id;
     const old = structuredClone(a.state.model[a.byId(three).sid]);
-    delete old.sepEnd;
-    old.v = [old.v[0] + 1, 'z'];
+    delete old.ends;
+    Object.assign(old, { sepEnd: false, v: [old.v[0] + 1, 'z'] });
     merge(a.state, [old]);
     await reconcile(a.state, a, { present: true, mainWin: 1 });
-    assert.equal(a.byId(three).sepEnd, true);
-    // nor is a value that is not true or false taken
-    merge(a.state, [{ ...a.state.model[a.byId(three).sid], sepEnd: 'yes', v: [old.v[0] + 1, 'z'] }]);
-    assert.equal(a.state.model[a.byId(three).sid].sepEnd, undefined);
+    assert.equal(a.byId(three).ends, 1);
+    // nor is a value that is not a count taken
+    for (const [n, ends] of ['yes', true, -1, 1.5, 17].entries()) {
+        merge(a.state, [{ ...a.state.model[a.byId(three).sid], ends, v: [old.v[0] + 1 + n, 'z'] }]);
+        assert.equal(a.state.model[a.byId(three).sid].ends, undefined);
+    }
 });
 
 test('a container end stays single when its unloaded copy is swapped', async () => {
@@ -737,8 +842,8 @@ test('a container end stays single when its unloaded copy is swapped', async () 
     a.open('https://a.example/2');
     const three = a.open('https://a.example/3');
     await sync(a, b);
-    Object.assign(a.byId(one), { sep: 'Box' });
-    Object.assign(a.byId(three), { sepEnd: true });
+    a.byId(one).seps = [{ name: 'Box', folded: false, box: true }];
+    a.byId(three).ends = 1;
     await sync(a, b);
     // looked at and moved on here; b swaps its unloaded copy for one at the new address
     Object.assign(a.byId(three), { u: 'https://a.example/3b', user: true });
@@ -752,6 +857,35 @@ test('a container end stays single when its unloaded copy is swapped', async () 
     await sync(a, b);
     same(a, b);
     assert.deepEqual(b.view(), ['https://a.example/1b ={Box}', 'https://a.example/2', 'https://a.example/3b =}']);
+});
+
+test('a swapped copy whose record lost its marks while away hands none over', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const one = a.open('https://a.example/1');
+    const two = a.open('https://a.example/2');
+    const three = a.open('https://a.example/3');
+    await sync(a, b);
+    // Out holds 1 to 3, In holds 1 and 2
+    a.byId(one).seps = [
+        { name: 'Out', folded: false, box: true },
+        { name: 'In', folded: false, box: true }
+    ];
+    a.byId(two).ends = 1;
+    a.byId(three).ends = 1;
+    await sync(a, b);
+    assert.deepEqual(b.view(), [
+        'https://a.example/1 ={Out} ={In}',
+        'https://a.example/2 =}',
+        'https://a.example/3 =}'
+    ]);
+    // with b away, In goes and 2 is looked at and moved on; b then swaps its unloaded copy of 2
+    a.byId(one).seps = [{ name: 'Out', folded: false, box: true }];
+    a.byId(two).ends = 0;
+    Object.assign(a.byId(two), { u: 'https://a.example/2b', user: true });
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1 ={Out}', 'https://a.example/2b', 'https://a.example/3 =}']);
 });
 
 test('a record from a version without colors does not wipe them', async () => {

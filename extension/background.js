@@ -1,5 +1,5 @@
 // Browser side of the mirror: reads tabs into the model, applies the model to tabs, talks to the relay.
-import { BLANK, SYNCABLE, capture, merge, newer, reconcile, tombstone } from './core.js';
+import { BLANK, SYNCABLE, capture, heads, merge, newer, reconcile, tombstone } from './core.js';
 
 const SCAN_DELAY = 150; // after a tab event
 const SCAN_EVERY = 5000; // in case a change notice from the tree extension was lost
@@ -22,6 +22,7 @@ const ours = new Set(); // tab ids we are closing ourselves
 const fragile = new Map(); // tab id -> until when its closing counts as a side effect of ours
 const navigated = new Set(); // tab ids whose address changed while someone was looking at them
 const settling = new Map(); // tab id -> until when a new address is the page finding its feet
+let marksDoor = false; // the fork lists the heads of a tab, so it also takes them
 let cfg;
 let base;
 let state;
@@ -100,6 +101,9 @@ async function readTree(tabs) {
         for (const it of Array.isArray(list) ? list : []) {
             tree.set(it.id, it);
         }
+        if (Array.isArray(list) && list.length) {
+            marksDoor = Array.isArray(list[0].seps);
+        }
     }
     return tree;
 }
@@ -117,10 +121,9 @@ async function read() {
             fold: node?.folded,
             color: node && (node.color ?? null),
             name: node && (node.title ?? null),
-            // a fork from before separators says nothing of them: unknown, not "none"
-            sep: node && 'sep' in node ? node.sep : undefined,
-            sepFold: node && typeof node.sepFolded === 'boolean' ? node.sepFolded : undefined,
-            sepEnd: node && typeof node.sepEnd === 'boolean' ? node.sepEnd : undefined
+            // a fork from before nested containers says nothing of them: unknown, not "none"
+            seps: node && Array.isArray(node.seps) ? heads(node.seps) : undefined,
+            ends: node && Array.isArray(node.seps) && Number.isInteger(node.sepEnds) ? node.sepEnds : undefined
         };
     });
 }
@@ -235,9 +238,18 @@ const view = {
         return typeof done === 'boolean' ? done : undefined;
     },
 
-    async set(id, { color, name, sep, sepFold, sepEnd }) {
-        const msg = { type: 'sidebery-set', tabId: id, color, title: name, sep, sepFolded: sepFold, sepEnd };
-        return (await ask(msg)) === true;
+    // Answers the fields that were set: a fork from before nested containers takes no heads
+    async set(id, change) {
+        const { color, name, seps, ends } = change;
+        const msg = { type: 'sidebery-set', tabId: id, color, title: name };
+        const set = { ...change };
+        if (marksDoor) {
+            Object.assign(msg, { seps, sepEnds: ends });
+        } else {
+            delete set.seps;
+            delete set.ends;
+        }
+        return (await ask(msg)) === true ? set : false;
     }
 };
 

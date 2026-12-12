@@ -33,6 +33,8 @@ const PREFS = {
     'datareporting.policy.dataSubmissionPolicyBypassNotification': true,
     'network.captive-portal-service.enabled': false,
     'network.connectivity-service.enabled': false,
+    // the real profiles run with this off: a tab opened from a link is made last, then moved
+    'browser.tabs.insertRelatedAfterCurrent': false,
     // the real profiles run with this on; it is why the extension only talks to loopback
     'dom.security.https_only_mode': true,
     'devtools.console.stdout.content': true,
