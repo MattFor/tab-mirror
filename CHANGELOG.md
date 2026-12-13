@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 20:04 CET 13-12-2026
 
 ### Added
 
@@ -14,3 +14,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the Sidebery fork, the tree crosses too: nesting, pinned sections, folds, colours, custom titles, separators and containers. Tabs move in place.
 - Changes made while the machines are apart merge when they meet. For one tab, the later change wins.
 - `install` script that writes the relay config, starts the relay at login and builds the extension package.
+
+[1.0.0]: https://github.com/MattFor/tab-mirror/releases/tag/v1.0.0
