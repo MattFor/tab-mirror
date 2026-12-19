@@ -1,5 +1,5 @@
 // Browser side of the mirror: reads tabs into the model, applies the model to tabs, talks to the relay.
-import { BLANK, SYNCABLE, capture, heads, merge, newer, reconcile, tombstone } from './core.js';
+import { BLANK, SYNCABLE, capture, heads, merge, newer, reconcile, restoring, tombstone } from './core.js';
 
 const SCAN_DELAY = 150; // after a tab event
 const SCAN_EVERY = 5000; // in case a change notice from the tree extension was lost
@@ -23,6 +23,8 @@ const fragile = new Map(); // tab id -> until when its closing counts as a side 
 const navigated = new Set(); // tab ids whose address changed while someone was looking at them
 const settling = new Map(); // tab id -> until when a new address is the page finding its feet
 let marksDoor = false; // the fork lists the heads of a tab, so it also takes them
+let startTabs = new Set(); // ids of the tabs open when the mirror started, until the first scan
+let restored = new Map(); // what of those tabs was not read yet, by sid
 let cfg;
 let base;
 let state;
@@ -136,6 +138,14 @@ async function scan() {
         await sleep(quietUntil - Date.now());
     }
     const rows = await read();
+    if (startTabs.size) {
+        restored = restoring(
+            rows.filter(({ tab }) => startTabs.has(tab.id) && sidOf.has(tab.id)).map(({ tab }) => sidOf.get(tab.id))
+        );
+        startTabs.clear();
+    }
+    const left = () => [...restored.values()].reduce((n, fields) => n + fields.size, 0);
+    const unread = left();
     const local = rows
         .filter(({ tab }) => sidOf.has(tab.id))
         .map(({ tab: t, ...tree }) => ({
@@ -147,14 +157,17 @@ async function scan() {
             pin: t.pinned,
             win: t.windowId
         }));
-    const changed = capture(state, local, { order: !state.frozen });
+    const changed = capture(state, local, { order: !state.frozen, restored });
     for (const { tab } of rows.filter((row) => row.tab.status === 'complete')) {
         navigated.delete(tab.id);
     }
     if (changed.length) {
         save();
         await push(changed);
-        // this window may not be in the order every browser keeps yet, as with a new section
+    }
+    // this window may not be in the order every browser keeps yet, as with a new section; and
+    // a tab read for the first time since the start gets the record's tree again
+    if (changed.length || left() < unread) {
         retries = 2;
         applySoon();
     }
@@ -433,8 +446,10 @@ async function start() {
     state = (await browser.storage.local.get('state')).state ?? fresh;
     online(false);
     await sessionRestored();
+    const open = await readTabs();
+    startTabs = new Set(open.map((t) => t.id));
     // what the browser loaded by itself at start-up (pinned tabs, the tab in front) settles too
-    for (const tab of (await readTabs()).filter((t) => !t.discarded)) {
+    for (const tab of open.filter((t) => !t.discarded)) {
         settling.set(tab.id, tab.status === 'complete' ? Date.now() + SETTLE : Infinity);
     }
     listen();

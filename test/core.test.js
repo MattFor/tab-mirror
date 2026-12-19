@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BLANK, arrange, capture, merge, reconcile, tombstone } from '../extension/core.js';
+import { BLANK, arrange, capture, merge, reconcile, restoring, tombstone } from '../extension/core.js';
 
 // A browser with the Sidebery fork's tree rules (ported from its updateTabsTree, pinned parents
 // included) and its door, enough to catch a plan that would make Sidebery re-parent tabs behind
@@ -15,6 +15,7 @@ class FakeBrowser {
         this.door = true; // the tree extension answers
         this.marks = true; // and it knows nested containers
         this.closed = 0; // tabs the mirror closed
+        this.restored = new Map(); // tabs the browser brought back at start, not read yet
     }
 
     byId(id) {
@@ -329,7 +330,7 @@ class FakeBrowser {
             win: 1,
             ...tree(t)
         }));
-        const changed = capture(this.state, local, { order: !this.state.frozen });
+        const changed = capture(this.state, local, { order: !this.state.frozen, restored: this.restored });
         this.list.forEach((t) => (t.user = false));
         return changed;
     }
@@ -914,6 +915,40 @@ test('a swapped copy whose record lost its marks while away hands none over', as
     same(a, b);
     assert.deepEqual(b.view(), ['https://a.example/1 ={Out}', 'https://a.example/2b', 'https://a.example/3 =}']);
 });
+
+for (const late of [false, true]) {
+    test(`a browser back from a crash with an older session sends none of it${late ? ', also when its tree extension answers late' : ''}`, async () => {
+        const a = new FakeBrowser('A');
+        const b = new FakeBrowser('B');
+        const p = a.open('http://p/');
+        a.open('http://c/', p);
+        const q = a.open('http://q/');
+        a.open('http://r/');
+        await sync(a, b);
+        a.setFold(p, true);
+        a.paint(q, 'red', 'Mine');
+        await sync(a, b);
+        // B's session file is written here; B goes on, then crashes
+        const saved = structuredClone(b.list);
+        a.setFold(p, false);
+        a.setPin(q, true);
+        a.paint(q, 'blue');
+        b.close(b.list.find((t) => t.u === 'http://r/').id);
+        await sync(a, b);
+        const want = a.view();
+        assert.ok(!want.some((l) => l.includes('[folded]') || l.includes('http://r/')));
+        // B starts again with what the session file held, and with the mirror's own newer state
+        b.list = saved;
+        b.restored = restoring(b.list.map((t) => t.sid));
+        b.door = !late;
+        await sync(a, b);
+        b.door = true;
+        await sync(a, b);
+        assert.deepEqual(a.view(), want);
+        same(a, b);
+        assert.equal(b.restored.size, 0);
+    });
+}
 
 test('a record from a version without colors does not wipe them', async () => {
     const a = new FakeBrowser('a');

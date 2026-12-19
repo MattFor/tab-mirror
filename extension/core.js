@@ -17,6 +17,8 @@ const LOOKS = ['fold', 'color', 'name', 'seps', 'ends'];
 // what the tree extension sets with one call
 const SET = ['color', 'name', 'seps', 'ends'];
 const MARKS = ['seps', 'ends'];
+// what of a tab the browser restores at start; pos stands for the order
+const RESTORED = ['pin', 'par', 'pos', ...LOOKS];
 const SEP_MAX = 100;
 // the most separators and containers that start or end on one tab
 export const SEP_DEPTH = 16;
@@ -184,22 +186,48 @@ export function longestOrdered(seq, isBefore) {
     return keep;
 }
 
+// The tabs the browser brought back at start: sid -> what of them was not read yet.
+export const restoring = (sids) => new Map(sids.map((sid) => [sid, new Set(RESTORED)]));
+
+// What the browser restores at start can be older than the records: after a crash its session
+// file lags behind by seconds. So the first value read after a start is taken as agreed where
+// a value was agreed before, and reconcile gives the tab the record's value again.
+function restore(sh, tab, pending) {
+    for (const f of pending) {
+        if (f !== 'pos' && tab[f] !== undefined) {
+            if (sh[f] !== undefined) {
+                sh[f] = tab[f];
+            }
+            pending.delete(f);
+        }
+    }
+}
+
 // Browser -> model. `local` is this browser's syncable tabs in order:
 // { sid, u, t, pin, par, fold, color, name, win } (u null while unknown; par, fold, color and
-// name undefined where the tree extension did not answer). `opts`: { order }.
+// name undefined where the tree extension did not answer). `opts`: { order, restored }, with
+// restored from restoring(); capture takes from it what it read.
 // Returns the sids whose record changed.
 export function capture(state, local, opts) {
     const { model, shadow } = state;
+    const restored = opts.restored ?? new Map();
     const dirty = new Set();
     const joined = new Set(); // tabs whose group of siblings changed: their old position means nothing there
+    let frozen = !opts.order;
 
     for (const tab of local) {
         let it = model[tab.sid];
+        const pending = restored.get(tab.sid);
+        if (pending?.delete('pos')) {
+            frozen = true; // the order the browser restored is not a move made here
+        }
         if (!it || it.del) {
-            // closed elsewhere and still open here: reconcile closes it; without a shadow it was reopened
-            if (!tab.u || (it && shadow[tab.sid])) {
+            // closed elsewhere and still open here: reconcile closes it; without a shadow it was
+            // reopened, unless the browser brought it back at start after a crash
+            if (!tab.u || (it && (shadow[tab.sid] || pending))) {
                 continue;
             }
+            restored.delete(tab.sid);
             it = model[tab.sid] = { sid: tab.sid, u: tab.u, t: tab.t, pin: tab.pin, par: tab.par ?? null };
             it.fold = tab.fold === true;
             shadow[tab.sid] = { u: it.u, pin: it.pin, par: tab.par, fold: tab.fold };
@@ -215,6 +243,9 @@ export function capture(state, local, opts) {
             continue;
         }
         const sh = (shadow[tab.sid] ??= { u: tab.u ?? it.u, pin: tab.pin, pos: it.pos });
+        if (pending) {
+            restore(sh, tab, pending);
+        }
         const take = (field, value) => {
             sh[field] = value;
             if (!same(it[field], value)) {
@@ -270,7 +301,14 @@ export function capture(state, local, opts) {
         }
     }
 
-    captureOrder(state, local, dirty, joined, !opts.order);
+    // a tab closed since is no longer the one restored, also when it is reopened
+    const here = new Set(local.map((tab) => tab.sid));
+    for (const [sid, pending] of restored) {
+        if (!pending.size || !here.has(sid)) {
+            restored.delete(sid);
+        }
+    }
+    captureOrder(state, local, dirty, joined, frozen);
     for (const sid of dirty) {
         model[sid].v = [++state.clock, state.client];
     }
