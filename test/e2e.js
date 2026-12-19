@@ -283,13 +283,17 @@ async function main() {
         await mirrored('n1 became n1b and kept its child', (v) => v.includes('n2 < n1b') && !has('n1')(v));
         assert.deepEqual([hits('n1'), hits('n2'), hits('m1'), hits('n1b')], [1, 1, 1, 1]);
         assert.ok((await tabs('B')).find((t) => nameOf(t) === 'n1b').unloaded);
-        const closed = await rig.run(
-            'B',
-            `return (await browser.sessions.getRecentlyClosed()).map((c) => c.tab?.url ?? '')`
-        );
-        assert.ok(
-            !closed.some((url) => /\/p\/n[12]$/.test(url)),
-            `a swapped tab was left in the list of closed tabs: ${closed}`
+        // B forgets the closed copy a moment after closing it, and the views can agree before that
+        await until(
+            'no swapped tab left in the list of closed tabs',
+            async () => {
+                const closed = await rig.run(
+                    'B',
+                    `return (await browser.sessions.getRecentlyClosed()).map((c) => c.tab?.url ?? '')`
+                );
+                return !closed.some((url) => /\/p\/n[12]$/.test(url)) || `closed tabs: ${closed}`;
+            },
+            5000
         );
     });
 
