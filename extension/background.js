@@ -281,7 +281,7 @@ async function mainWindow() {
 
 async function apply() {
     await scan();
-    const todo = await reconcile(state, view, { present: await present(), mainWin: await mainWindow() });
+    const todo = await reconcile(state, view, { present: await present(), mainWin: await mainWindow(), restored });
     held = todo.unsafe || todo.stale;
     // a change here that is not believed yet clears up in seconds; anything else waits for a tab switch
     if (todo.unsafe && retries-- > 0) {

@@ -206,7 +206,7 @@ function restore(sh, tab, pending) {
 // Browser -> model. `local` is this browser's syncable tabs in order:
 // { sid, u, t, pin, par, fold, color, name, win } (u null while unknown; par, fold, color and
 // name undefined where the tree extension did not answer). `opts`: { order, restored }, with
-// restored from restoring(); capture takes from it what it read.
+// restored from restoring(); capture takes from it what it read, reconcile the order it laid out.
 // Returns the sids whose record changed.
 export function capture(state, local, opts) {
     const { model, shadow } = state;
@@ -218,10 +218,8 @@ export function capture(state, local, opts) {
     for (const tab of local) {
         let it = model[tab.sid];
         const pending = restored.get(tab.sid);
-        if (pending?.delete('pos')) {
-            frozen = true; // the order the browser restored is not a move made here
-        }
         if (!it || it.del) {
+            pending?.delete('pos'); // no record lays it out
             // closed elsewhere and still open here: reconcile closes it; without a shadow it was
             // reopened, unless the browser brought it back at start after a crash
             if (!tab.u || (it && (shadow[tab.sid] || pending))) {
@@ -245,6 +243,8 @@ export function capture(state, local, opts) {
         const sh = (shadow[tab.sid] ??= { u: tab.u ?? it.u, pin: tab.pin, pos: it.pos });
         if (pending) {
             restore(sh, tab, pending);
+            // the order the browser restored is not a move made here, until reconcile lays it out
+            frozen ||= pending.has('pos');
         }
         const take = (field, value) => {
             sh[field] = value;
@@ -482,7 +482,8 @@ function settle(state, sid, fields) {
 //   layout(win, [{ id, par }]) -> true done, false refused, undefined when the tree cannot be set
 //   fold(id, folded), set(id, { color, name }) -> the same
 // New tabs and the layout come before closing anything, so no branch is closed with its parent.
-// Order stays frozen (state.frozen) for as long as a plan comes back unsafe.
+// Order stays frozen (state.frozen) for as long as a plan comes back unsafe. `ctx`: { present,
+// mainWin, restored }, with restored the map capture takes.
 export async function reconcile(state, browser, ctx) {
     const todo = plan(state, await browser.tabs(), ctx);
     const { model, shadow } = state;
@@ -532,7 +533,10 @@ export async function reconcile(state, browser, ctx) {
         // while order is frozen a position is taken as agreed, so new tabs do not count as moved
         seq.forEach((w) => settle(state, w.sid, done ? ['par', 'pos'] : ['pos']));
         if (done) {
-            seq.forEach((w) => ready.add(w.sid));
+            seq.forEach((w) => {
+                ready.add(w.sid);
+                ctx.restored?.get(w.sid)?.delete('pos');
+            });
         } else {
             todo.unsafe = true;
         }

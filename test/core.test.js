@@ -369,7 +369,7 @@ async function sync(a, b, present = true) {
             const sent = structuredClone(Object.values(from.state.model));
             moved += merge(to.state, sent).length;
             moved += to.scan().length;
-            const todo = await reconcile(to.state, to, { present, mainWin: 1 });
+            const todo = await reconcile(to.state, to, { present, mainWin: 1, restored: to.restored });
             held ||= todo.unsafe || todo.stale;
             moved += to.scan().length;
         }
@@ -924,6 +924,7 @@ for (const late of [false, true]) {
         a.open('http://c/', p);
         const q = a.open('http://q/');
         a.open('http://r/');
+        const s = a.open('http://s/');
         await sync(a, b);
         a.setFold(p, true);
         a.paint(q, 'red', 'Mine');
@@ -933,6 +934,7 @@ for (const late of [false, true]) {
         a.setFold(p, false);
         a.setPin(q, true);
         a.paint(q, 'blue');
+        a.dragBranch(s, p);
         b.close(b.list.find((t) => t.u === 'http://r/').id);
         await sync(a, b);
         const want = a.view();
@@ -941,6 +943,8 @@ for (const late of [false, true]) {
         b.list = saved;
         b.restored = restoring(b.list.map((t) => t.sid));
         b.door = !late;
+        // the mirror scans more than once before it first lays the window out
+        assert.deepEqual([...b.scan(), ...b.scan()], []);
         await sync(a, b);
         b.door = true;
         await sync(a, b);
