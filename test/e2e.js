@@ -499,6 +499,38 @@ async function main() {
         await mirrored('n1, n2 closed', (v) => !has('n1')(v) && !has('n2')(v));
     });
 
+    await step('a container pinned or unpinned whole keeps its frame on both', async () => {
+        const marks = (v) => v.filter((t) => /^(P )?w\d/.test(t)).join(' | ');
+        const box = async () => {
+            assert.equal(
+                await door('A', { type: 'sidebery-set', name: 'w1', seps: [{ name: 'Box', box: true }] }),
+                true
+            );
+            assert.equal(await door('A', { type: 'sidebery-set', name: 'w2', sepEnds: 1 }), true);
+        };
+        for (const name of ['w1', 'w2', 'w3']) await open('A', name);
+        await mirrored('w1 to w3 opened', has('w3'));
+        await box();
+        await mirrored('Box on w1 and w2', (v) => marks(v) === 'w1 ={Box} | w2 =} | w3');
+        // the fork's own Pin keeps the frame; a pin by the browser drops it, so A gets it back here
+        await update('A', 'w1', { pinned: true });
+        await update('A', 'w2', { pinned: true });
+        await box();
+        const pinned = (v) => marks(v) === 'P w1 ={Box} | P w2 =} | w3';
+        await mirrored('Box pinned on both', pinned);
+        await sleep(3000);
+        await mirrored('still framed on both', pinned);
+        await update('A', 'w2', { pinned: false });
+        await update('A', 'w1', { pinned: false });
+        await box();
+        const unpinned = (v) => marks(v) === 'w1 ={Box} | w2 =} | w3';
+        await mirrored('Box unpinned on both', unpinned);
+        await sleep(3000);
+        await mirrored('still framed after the unpin', unpinned);
+        for (const name of ['w1', 'w2', 'w3']) await close('A', name);
+        await mirrored('w1 to w3 closed', (v) => !has('w1')(v) && !has('w3')(v));
+    });
+
     await step('a separator stays single when its tab is swapped or closed', async () => {
         const seps = (v) => v.filter((t) => t.includes('={'));
         const one = (name) => (v) => seps(v).length === 1 && seps(v)[0].startsWith(`P ${name}`);

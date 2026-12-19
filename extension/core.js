@@ -16,6 +16,7 @@ const COLOR = /^[\w#-]{1,32}$/;
 const LOOKS = ['fold', 'color', 'name', 'seps', 'ends'];
 // what the tree extension sets with one call
 const SET = ['color', 'name', 'seps', 'ends'];
+const MARKS = ['seps', 'ends'];
 const SEP_MAX = 100;
 // the most separators and containers that start or end on one tab
 export const SEP_DEPTH = 16;
@@ -453,9 +454,13 @@ export async function reconcile(state, browser, ctx) {
         await browser.navigate(id, model[sid].u);
         settle(state, sid, ['u']);
     }
+    // a tab the browser pins or unpins hands its marks on, and a container that goes whole loses
+    // them: the tab gets the record's marks back below, as the machine that pinned it shows them
+    const repinned = new Set();
     for (const { id, sid, pinned } of todo.pin.filter((s) => open(s.sid))) {
         await browser.pin(id, pinned);
         settle(state, sid, ['pin']);
+        repinned.add(sid);
     }
     const marked = (r) => r && (Array.isArray(r.seps) || r.ends > 0);
     // read before the copies below forget what the tabs they replace show
@@ -522,7 +527,8 @@ export async function reconcile(state, browser, ctx) {
         const change = {};
         for (const f of SET) {
             // a new tab may have taken a color from its parent: it gets the record's in any case
-            if (it[f] !== undefined && (fresh.has(sid) || (sh[f] !== undefined && !same(sh[f], it[f])))) {
+            const known = fresh.has(sid) || (repinned.has(sid) && MARKS.includes(f));
+            if (it[f] !== undefined && (known || (sh[f] !== undefined && !same(sh[f], it[f])))) {
                 change[f] = it[f];
             }
         }

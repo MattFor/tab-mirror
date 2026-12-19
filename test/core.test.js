@@ -225,6 +225,10 @@ class FakeBrowser {
 
     async pin(id, pinned) {
         this.setPin(id, pinned);
+        // like the fork when the browser pins the tabs of a whole container one by one
+        if (this.dropsWholeOnPin) {
+            Object.assign(this.byId(id), { seps: null, ends: 0 });
+        }
     }
 
     async fold(id, folded) {
@@ -833,6 +837,29 @@ test('a container end carries over; a version without it wipes none', async () =
         merge(a.state, [{ ...a.state.model[a.byId(three).sid], ends, v: [old.v[0] + 1 + n, 'z'] }]);
         assert.equal(a.state.model[a.byId(three).sid].ends, undefined);
     }
+});
+
+test('a container pinned or unpinned whole keeps its frame on the other side', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const one = a.open('https://a.example/1');
+    const two = a.open('https://a.example/2');
+    a.open('https://a.example/3');
+    a.byId(one).seps = [{ name: 'Box', folded: false, box: true }];
+    a.byId(two).ends = 1;
+    await sync(a, b);
+    b.dropsWholeOnPin = true;
+    // the fork's own Pin keeps the frame of a container pinned whole
+    a.setPin(one, true);
+    a.setPin(two, true);
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view().slice(0, 2), ['P https://a.example/1 ={Box}', 'P https://a.example/2 =}']);
+    a.setPin(two, false);
+    a.setPin(one, false);
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.view(), ['https://a.example/1 ={Box}', 'https://a.example/2 =}', 'https://a.example/3']);
 });
 
 test('a container end stays single when its unloaded copy is swapped', async () => {
