@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 15:14 CET 19-12-2026
+
+### Fixed
+
+- After a crash, the browser no longer sends the older session it restored to the other machine. Before, a fold, parent, pin, colour or container undone just before the crash could come back on both machines, and a tab closed just before it could reopen on both.
+
 ## [1.0.1] - 13:31 CET 19-12-2026
 
 ### Fixed
@@ -21,5 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changes made while the machines are apart merge when they meet. For one tab, the later change wins.
 - `install` script that writes the relay config, starts the relay at login and builds the extension package.
 
+[1.0.2]: https://github.com/MattFor/tab-mirror/releases/tag/v1.0.2
 [1.0.1]: https://github.com/MattFor/tab-mirror/releases/tag/v1.0.1
 [1.0.0]: https://github.com/MattFor/tab-mirror/releases/tag/v1.0.0

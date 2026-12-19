@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Tab Mirror",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Keeps the open tabs of two browsers the same through a relay you run yourself.",
   "browser_specific_settings": { "gecko": { "id": "tab-mirror@mattfor.com" } },
   "permissions": ["tabs", "sessions", "storage", "idle", "http://127.0.0.1/*"],
