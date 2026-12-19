@@ -23,9 +23,13 @@ const SEP_MAX = 100;
 // the most separators and containers that start or end on one tab
 export const SEP_DEPTH = 16;
 
-// The heads of a tab as records hold them: null for none, else [{ name, folded, box? }] with
-// box true for a container, false for a separator, absent when the tree extension does not say.
-// Returns undefined for anything else.
+// A group's color as the tree extension draws it: a color name or #rrggbb
+const HEAD_COLOR = /^(#[0-9a-fA-F]{6}|blue|turquoise|cyan|green|yellow|orange|red|pink|purple|gray)$/;
+
+// The heads of a tab as records hold them: null for none, else [{ name, folded, box?, color? }]
+// with box true for a container, false for a separator, absent when the tree extension does not
+// say. color is null for none and absent when the tree extension does not say: it then keeps the
+// color it has. Returns undefined for anything else.
 export function heads(v) {
     if (v === null || (Array.isArray(v) && !v.length)) {
         return null;
@@ -37,16 +41,25 @@ export function heads(v) {
     for (const h of v) {
         const name = typeof h?.name === 'string' && h.name.length <= SEP_MAX;
         const box = h?.box === undefined || typeof h.box === 'boolean';
-        if (!name || !box || (h.folded !== undefined && typeof h.folded !== 'boolean')) {
+        const color = h?.color === undefined || h.color === null || HEAD_COLOR.test(h.color);
+        if (!name || !box || !color || (h.folded !== undefined && typeof h.folded !== 'boolean')) {
             return undefined;
         }
-        out.push({ name: h.name, folded: h.folded === true, ...(h.box !== undefined && { box: h.box }) });
+        out.push({
+            name: h.name,
+            folded: h.folded === true,
+            ...(h.box !== undefined && { box: h.box }),
+            ...(h.color !== undefined && { color: h.color })
+        });
     }
     return out;
 }
 
-// A field's values are the same; a list of heads by what it holds
-const same = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && JSON.stringify(a) === JSON.stringify(b));
+// A field's values are the same; a list of heads by what it holds, where a head with no color key
+// (from Tab Mirror 1.0) and one with color null are the same head
+const headsKey = (v) =>
+    JSON.stringify(v.map((h) => (h && typeof h === 'object' ? { ...h, color: h.color ?? null } : h)));
+const same = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && headsKey(a) === headsKey(b));
 
 export function newer(a, b) {
     return !b || a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);

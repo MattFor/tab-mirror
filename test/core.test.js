@@ -705,6 +705,8 @@ test('separators carry over, folded or not; a version without them wipes none', 
         [{ name: 1 }],
         [{ name: 'A', folded: 'yes' }],
         [{ name: 'A', box: 1 }],
+        [{ name: 'A', color: 'url(x)' }],
+        [{ name: 'A', color: 3 }],
         Array.from({ length: 17 }, () => ({ name: '' })),
         'Dev'
     ];
@@ -757,6 +759,31 @@ test('separators and containers in containers carry over as they are', async () 
     // the same heads read again are no change
     const v = structuredClone(a.state.model[a.byId(one).sid].v);
     a.byId(one).seps = structuredClone(a.byId(one).seps);
+    await sync(a, b);
+    assert.deepEqual(a.state.model[a.byId(one).sid].v, v);
+});
+
+test('a group color carries over, and so does taking it away', async () => {
+    const a = new FakeBrowser('a');
+    const b = new FakeBrowser('b');
+    const one = a.open('https://a.example/1');
+    a.open('https://a.example/2');
+    await sync(a, b);
+    a.byId(one).seps = [{ name: 'Box', folded: false, box: true, color: '#2a7fff' }];
+    a.list[1].ends = 1;
+    await sync(a, b);
+    same(a, b);
+    assert.deepEqual(b.list[0].seps, [{ name: 'Box', folded: false, box: true, color: '#2a7fff' }]);
+    b.list[0].seps = [{ name: 'Box', folded: false, box: true, color: null }];
+    await sync(a, b);
+    assert.deepEqual(a.byId(one).seps, [{ name: 'Box', folded: false, box: true, color: null }]);
+    // a tree extension that says nothing of colors sends heads without one
+    b.list[0].seps = [{ name: 'Box', folded: true, box: true }];
+    await sync(a, b);
+    assert.deepEqual(a.byId(one).seps, [{ name: 'Box', folded: true, box: true }]);
+    // an update of the tree extension that reads the same head with color null is no change
+    const v = structuredClone(a.state.model[a.byId(one).sid].v);
+    for (const x of [a, b]) x.list[0].seps = [{ name: 'Box', folded: true, box: true, color: null }];
     await sync(a, b);
     assert.deepEqual(a.state.model[a.byId(one).sid].v, v);
 });

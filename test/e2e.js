@@ -64,7 +64,7 @@ async function view(inst) {
     const byId = new Map(all.map((t) => [t.id, t]));
     const looks = (t) =>
         `${t.fold ? ' [folded]' : ''}${t.color ? ` #${t.color}` : ''}${t.title ? ` "${t.title}"` : ''}` +
-        t.seps.map((h) => ` ={${h.name}${h.folded ? '+' : ''}}`).join('') +
+        t.seps.map((h) => ` ={${h.name}${h.folded ? '+' : ''}${h.color ? `:${h.color}` : ''}}`).join('') +
         ' =}'.repeat(t.ends);
     return all.map(
         (t) => `${t.pin ? 'P ' : ''}${nameOf(t)}${byId.has(t.par) ? ` < ${nameOf(byId.get(t.par))}` : ''}${looks(t)}`
@@ -501,6 +501,29 @@ async function main() {
         await mirrored('still so', (v) => marks(v) === 'n1 ={Out} ={In+} | n2 ={Mid} =} =}');
         for (const name of ['n1', 'n2']) await close('A', name);
         await mirrored('n1, n2 closed', (v) => !has('n1')(v) && !has('n2')(v));
+    });
+
+    await step('a container color goes both ways; a head sent without one keeps it', async () => {
+        const marks = (v) => v.filter((t) => /^k\d/.test(t)).join(' | ');
+        for (const name of ['k1', 'k2']) await open('A', name);
+        await mirrored('k1, k2 opened', has('k2'));
+        const box = (color) => [{ name: 'Box', box: true, ...(color !== undefined && { color }) }];
+        assert.equal(await door('A', { type: 'sidebery-set', name: 'k1', seps: box('#2a7fff') }), true);
+        assert.equal(await door('A', { type: 'sidebery-set', name: 'k2', sepEnds: 1 }), true);
+        // the tabs keep no color: a color set from outside does not go to them
+        await mirrored('the blue Box on both', (v) => marks(v) === 'k1 ={Box:#2a7fff} | k2 =}');
+        rig.focus('B');
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'k1', seps: box('green') }), true);
+        await mirrored('the green Box on both', (v) => marks(v) === 'k1 ={Box:green} | k2 =}');
+        // as Tab Mirror 1.0 sends heads: with no color key
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'k1', seps: box() }), true);
+        await sleep(3000);
+        await mirrored('still green on both', (v) => marks(v) === 'k1 ={Box:green} | k2 =}');
+        assert.equal(await door('B', { type: 'sidebery-set', name: 'k1', seps: box(null) }), true);
+        await mirrored('no color on both', (v) => marks(v) === 'k1 ={Box} | k2 =}');
+        rig.focus('A');
+        for (const name of ['k1', 'k2']) await close('A', name);
+        await mirrored('k1, k2 closed', (v) => !has('k1')(v) && !has('k2')(v));
     });
 
     await step('a separator or container pinned or unpinned whole keeps its line or frame on both', async () => {
