@@ -503,20 +503,44 @@ async function main() {
         await mirrored('n1, n2 closed', (v) => !has('n1')(v) && !has('n2')(v));
     });
 
-    await step('a container pinned or unpinned whole keeps its frame on both', async () => {
+    await step('a separator or container pinned or unpinned whole keeps its line or frame on both', async () => {
         const marks = (v) => v.filter((t) => /^(P )?w\d/.test(t)).join(' | ');
-        const box = async () => {
-            assert.equal(
-                await door('A', { type: 'sidebery-set', name: 'w1', seps: [{ name: 'Box', box: true }] }),
-                true
-            );
-            assert.equal(await door('A', { type: 'sidebery-set', name: 'w2', sepEnds: 1 }), true);
-        };
+        const lines = (v) => v.filter((t) => t.includes('={Line}')).length;
+        const set = async (name, props) =>
+            assert.equal(await door('A', { type: 'sidebery-set', name, ...props }), true);
         for (const name of ['w1', 'w2', 'w3']) await open('A', name);
         await mirrored('w1 to w3 opened', has('w3'));
+        // a plain separator over w1 and w2, side by side: Stop on w3 ends it
+        const line = () => set('w1', { seps: [{ name: 'Line', box: false }] });
+        await line();
+        await set('w3', { seps: [{ name: 'Stop', box: false }] });
+        await mirrored('Line on w1 and w2', (v) => marks(v) === 'w1 ={Line} | w2 | w3 ={Stop}');
+        // the fork's own Pin keeps the line; a pin by the browser drops it, so A gets it back here
+        await update('A', 'w1', { pinned: true });
+        await update('A', 'w2', { pinned: true });
+        await line();
+        const linePinned = (v) => marks(v) === 'P w1 ={Line} | P w2 | w3 ={Stop}' && lines(v) === 1;
+        await mirrored('Line pinned on both', linePinned);
+        await sleep(3000);
+        await mirrored('still one line on both', linePinned);
+        await update('A', 'w2', { pinned: false });
+        await update('A', 'w1', { pinned: false });
+        await line();
+        // back at the top of the panel, the line reaches down to Stop
+        const lineUnpinned = (v) => marks(v) === 'w1 ={Line} | w2 | w3 ={Stop}' && lines(v) === 1;
+        await mirrored('Line unpinned on both', lineUnpinned);
+        await sleep(3000);
+        await mirrored('still one line after the unpin', lineUnpinned);
+        await set('w1', { sep: null });
+        await set('w3', { sep: null });
+        await mirrored('lines removed', (v) => !v.some((t) => t.includes('={Line}') || t.includes('={Stop}')));
+        // a container over w1 and w2
+        const box = async () => {
+            await set('w1', { seps: [{ name: 'Box', box: true }] });
+            await set('w2', { sepEnds: 1 });
+        };
         await box();
         await mirrored('Box on w1 and w2', (v) => marks(v) === 'w1 ={Box} | w2 =} | w3');
-        // the fork's own Pin keeps the frame; a pin by the browser drops it, so A gets it back here
         await update('A', 'w1', { pinned: true });
         await update('A', 'w2', { pinned: true });
         await box();
