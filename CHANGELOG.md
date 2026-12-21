@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `./install --token` now changes the token on a machine that is already set up. Before, it did nothing.
+- The relay starts when its saved state is damaged. It keeps the damaged file as `state.bad` and gets the tabs back from the browsers.
+- The relay saves again after the disk was full. Before, it stopped saving until the next start.
+
+### Security
+
+- Only your user can read `dist/tab-mirror.xpi`, because it holds the token.
+
 ## [1.1.0] - 21:36 CET 19-12-2026
 
 ### Added
