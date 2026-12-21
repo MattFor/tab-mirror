@@ -37,6 +37,8 @@ const PREFS = {
     'browser.tabs.insertRelatedAfterCurrent': false,
     // the real profiles run with this on; it is why the extension only talks to loopback
     'dom.security.https_only_mode': true,
+    // on in the real profiles too: a web page asks before it opens a WebSocket to this machine
+    'network.lna.websocket.enabled': true,
     'devtools.console.stdout.content': true,
     'devtools.console.stdout.chrome': true
 };
