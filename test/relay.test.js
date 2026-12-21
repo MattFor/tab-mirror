@@ -30,7 +30,8 @@ async function relay(name, port, peer = null) {
     const env = { ...process.env, TAB_MIRROR_CONFIG: path.join(dir, 'relay.json'), XDG_STATE_HOME: dir };
     const proc = spawn('python3', [relayPy], { env, stdio: ['ignore', 'pipe', 'inherit'] });
     procs.push(proc);
-    await new Promise((ok) => proc.stdout.once('data', ok));
+    // a warning about the state file can come before the port opens
+    await new Promise((ok) => proc.stdout.on('data', (d) => String(d).includes('listening on') && ok()));
     return proc;
 }
 
