@@ -1,6 +1,7 @@
 #!/bin/sh
 # Sets this machine up: relay config, relay autostart (started now), and the extension package.
 #   ./install [--tailnet] [--peer NAME] [--token TOKEN] [--first-run replace-pinned]
+# Run again with --token to change the secret; do the same on the other machine, then install both packages.
 # --tailnet   also listen on this machine's tailnet address, for the other machine's relay
 # --peer      tailscale name of the machine whose relay this one follows
 # --token     the shared secret; made up on the first machine, passed in on the second
@@ -27,6 +28,15 @@ if [ ! -f "$conf" ]; then
     [ -n "$token" ] || token=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
     (umask 077 && printf '{"token": "%s", "port": %s, "tailnet": %s, "peer": %s}\n' "$token" "$port" "$tailnet" "$peer" >"$conf")
     echo "Wrote $conf"
+elif [ -n "$token" ]; then
+    python3 -c 'import json, sys
+with open(sys.argv[1], "r+") as f:
+    conf = json.load(f)
+    conf["token"] = sys.argv[2]
+    f.seek(0)
+    json.dump(conf, f)
+    f.truncate()' "$conf" "$token"
+    echo "Changed the token in $conf"
 fi
 token=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$conf")
 port=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["port"])' "$conf")
@@ -60,6 +70,7 @@ cp -R extension/. "$stage"
 rm -f "$stage/config.example.json"
 printf '{"relay": "http://127.0.0.1:%s", "token": "%s", "firstRun": %s}\n' "$port" "$token" "$first" >"$stage/config.json"
 rm -f dist/tab-mirror.xpi
-(cd "$stage" && zip -qr "$here/dist/tab-mirror.xpi" .)
+# the package holds the secret
+(umask 077 && cd "$stage" && zip -qr "$here/dist/tab-mirror.xpi" .)
 rm -r "$stage"
 echo "Built dist/tab-mirror.xpi: open it in the browser to install it (waterfox dist/tab-mirror.xpi)"

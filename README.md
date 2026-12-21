@@ -41,6 +41,8 @@ It prints nothing secret. The token is in `~/.config/tab-mirror/relay.json`. On 
 
 Each run writes the relay config, starts the relay now and at login, and builds `dist/tab-mirror.xpi`. Open that file in the browser and confirm.
 
+To change the token, run `./install --token NEWTOKEN` on both machines. Then open the new `dist/tab-mirror.xpi` in both browsers. The tabs do not sync until both have it.
+
 ## Usage
 
 After the install, Tab Mirror runs by itself. The toolbar button shows `!` while the relay on this machine is not available. [docs/details.md](docs/details.md) tells what is mirrored, how addresses cross, the limits and how to run the tests.
