@@ -69,7 +69,14 @@ def merge(incoming, source: str) -> list[dict]:
 def load() -> None:
 	if STATE.exists():
 		cutoff = (time.time() - KEEP_DELETED) * 1000
-		for item in json.loads(STATE.read_text()):
+		try:
+			saved = json.loads(STATE.read_text())
+		except ValueError:
+			# both browsers and the other relay still hold the records: start empty instead of not at all
+			STATE.replace(STATE.with_suffix(".bad"))
+			print(f"unreadable state moved to {STATE.with_suffix('.bad')}", flush=True)
+			return
+		for item in saved if isinstance(saved, list) else []:
 			# ponytail: a machine offline for longer than KEEP_DELETED brings such a tab back
 			if valid(item) and not (item.get("del") and item.get("d", cutoff) < cutoff):
 				items[item["sid"]] = item
@@ -83,8 +90,13 @@ def saver() -> None:
 		with lock:
 			text = json.dumps(list(items.values()))
 		tmp = STATE.with_suffix(".tmp")
-		tmp.write_text(text)
-		tmp.replace(STATE)
+		try:
+			tmp.write_text(text)
+			tmp.replace(STATE)
+		except OSError as e:  # a full disk: try again, or nothing is saved until the next restart
+			print(f"state not saved: {e}", flush=True)
+			time.sleep(30)
+			dirty.set()
 
 
 class Handler(BaseHTTPRequestHandler):

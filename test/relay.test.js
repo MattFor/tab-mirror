@@ -34,6 +34,16 @@ async function relay(name, port, peer = null) {
     return proc;
 }
 
+test('a relay with an unreadable state file starts and keeps the file', async () => {
+    const port = await freePort();
+    const state = path.join(work, 'broken', 'tab-mirror');
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(path.join(state, 'state.json'), '[{"sid": "a"');
+    await relay('broken', port);
+    assert.equal((await push(port, [{ sid: 'n1', v: [1, 'x'], u: 'https://example.com/' }])).status, 200);
+    assert.ok(fs.existsSync(path.join(state, 'state.bad')));
+});
+
 const push = (port, items, token = 'secret') =>
     fetch(`http://127.0.0.1:${port}/${token}/push`, {
         method: 'POST',
